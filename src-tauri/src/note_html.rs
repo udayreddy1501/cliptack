@@ -3,7 +3,7 @@
 //! as plain text: that is what a plain-text field, a terminal and Cliptack's own
 //! capture read.
 
-use pulldown_cmark::{html, Event, Options, Parser};
+use pulldown_cmark::{html, Event, Options, Parser, Tag, TagEnd};
 
 /// The GitHub flavour the note editor writes: tables, strikethrough and task
 /// lists on top of CommonMark.
@@ -25,9 +25,90 @@ pub fn render(markdown: &str) -> String {
     out
 }
 
+/// A note as readable plain text: the words without the Markdown that formats
+/// them, for Ctrl+T -> Plain text. Lists keep a `- ` or `1. ` so they still read
+/// as lists, and table cells are tab-separated so they land in a spreadsheet's
+/// columns.
+pub fn to_plain(markdown: &str) -> String {
+    let mut out = String::with_capacity(markdown.len());
+    // One entry per open list: the next number for an ordered one.
+    let mut lists: Vec<Option<u64>> = Vec::new();
+    let line_break = |out: &mut String| {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+    };
+
+    for event in Parser::new_ext(markdown, options()) {
+        match event {
+            Event::Text(s) | Event::Code(s) | Event::Html(s) | Event::InlineHtml(s) => out.push_str(&s),
+            Event::SoftBreak | Event::HardBreak => out.push('\n'),
+            Event::TaskListMarker(done) => out.push_str(if done { "[x] " } else { "[ ] " }),
+            Event::Start(Tag::List(first)) => {
+                line_break(&mut out);
+                lists.push(first);
+            }
+            Event::End(TagEnd::List(_)) => {
+                lists.pop();
+                if lists.is_empty() {
+                    line_break(&mut out);
+                    out.push('\n');
+                }
+            }
+            Event::Start(Tag::Item) => {
+                line_break(&mut out);
+                out.push_str(&"  ".repeat(lists.len().saturating_sub(1)));
+                match lists.last_mut() {
+                    Some(Some(n)) => {
+                        out.push_str(&format!("{n}. "));
+                        *n += 1;
+                    }
+                    _ => out.push_str("- "),
+                }
+            }
+            Event::End(TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::CodeBlock | TagEnd::BlockQuote(_)) => {
+                line_break(&mut out);
+                if lists.is_empty() {
+                    out.push('\n');
+                }
+            }
+            Event::End(TagEnd::TableCell) => out.push('\t'),
+            Event::End(TagEnd::TableHead | TagEnd::TableRow) => {
+                if out.ends_with('\t') {
+                    out.pop();
+                }
+                out.push('\n');
+            }
+            Event::End(TagEnd::Table) | Event::Rule => {
+                line_break(&mut out);
+                out.push('\n');
+            }
+            _ => {}
+        }
+    }
+    out.trim_end().to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_text_drops_the_markdown_but_keeps_the_shape() {
+        let out = to_plain(
+            "# Plan\n\nSome **bold** and `code`.\n\n- [x] done\n- ~~gone~~\n  - nested\n\n1. one\n2. two\n\n| a | b |\n|---|---|\n| 1 | 2 |",
+        );
+        assert_eq!(
+            out,
+            "Plan\n\nSome bold and code.\n\n- [x] done\n- gone\n  - nested\n\n1. one\n2. two\n\na\tb\n1\t2"
+        );
+    }
+
+    #[test]
+    fn plain_text_of_plain_prose_is_unchanged() {
+        assert_eq!(to_plain("just words"), "just words");
+        assert_eq!(to_plain(""), "");
+    }
 
     #[test]
     fn renders_the_formatting_the_editor_writes() {

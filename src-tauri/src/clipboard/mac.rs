@@ -3,7 +3,10 @@
 
 use super::types::{PollState, Snapshot};
 use objc2::rc::autoreleasepool;
-use objc2_app_kit::{NSPasteboard, NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF, NSWorkspace};
+use objc2_app_kit::{
+    NSPasteboard, NSPasteboardTypeHTML, NSPasteboardTypePNG, NSPasteboardTypeString,
+    NSPasteboardTypeTIFF, NSWorkspace,
+};
 use objc2_foundation::NSString;
 
 /// Markers that mean "do not record this". The first is the cross-app
@@ -43,7 +46,10 @@ pub fn poll(state: &mut PollState) -> Snapshot {
         if let Some(s) = pb.stringForType(NSPasteboardTypeString) {
             let text = s.to_string();
             if !text.is_empty() {
-                return Snapshot::Text(text);
+                let html = pb
+                    .stringForType(NSPasteboardTypeHTML)
+                    .and_then(|h| super::html_payload(&h.to_string()));
+                return Snapshot::Text { text, html };
             }
         }
 

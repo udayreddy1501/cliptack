@@ -14,10 +14,12 @@ import type {
   Folder,
   ExportFormat,
   ExportReport,
+  FileStatus,
   ImportReport,
   Item,
   MatchCount,
   PasteStatus,
+  QrMatrix,
   SecurityInfo,
   Settings,
   TransformOption,
@@ -42,6 +44,15 @@ export async function getItem(id: string): Promise<Item | null> {
  */
 export async function copyItem(id: string, transform?: string): Promise<void> {
   return invoke<void>("copy_item", { id, transform: transform ?? null });
+}
+
+/**
+ * The item as a QR code: a clip's text, a note's words, or an image's text.
+ * Rejects with a readable reason for a credential, an empty item, or text too
+ * long for a code.
+ */
+export async function qrCode(id: string): Promise<QrMatrix> {
+  return invoke<QrMatrix>("qr_code", { id });
 }
 
 /** The "paste as" entries that make sense for this item. Empty for images and credentials. */
@@ -151,6 +162,16 @@ export async function panelReady(): Promise<void> {
 export async function readBlob(relPath: string): Promise<Blob> {
   const bytes = await invoke<number[]>("read_blob", { relPath });
   return new Blob([new Uint8Array(bytes)], { type: "image/png" });
+}
+
+/** Whether each file of a copied-files item is still where it was copied from. */
+export async function fileStatus(id: string): Promise<FileStatus[]> {
+  return invoke<FileStatus[]>("file_status", { id });
+}
+
+/** Opens the file manager with that file selected. `path` must be one of the item's. */
+export async function showFileInFolder(id: string, path: string): Promise<void> {
+  return invoke<void>("show_file_in_folder", { id, path });
 }
 
 /* -- folders --------------------------------------------------------------- */

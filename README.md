@@ -26,14 +26,21 @@ protected your PC": choose **More info → Run anyway**.
   meeting.
 - **Tack anything to the screen.** `Ctrl+O` pops a clip — a JSON snippet, an
   image, a colour — out into a small always-on-top card.
-- **Paste as.** `Ctrl+T` prettifies JSON, decodes base64, changes case and more,
-  without changing what was saved.
+- **Paste as.** `Ctrl+T` pastes as plain text, prettifies JSON, decodes base64,
+  changes case and more, without changing what was saved.
+- **Keeps formatting.** Bold, links and lists copied from a browser or Word
+  paste back formatted; `Ctrl+T` → Plain text drops them.
+- **Search screenshots by their words.** The text in a copied image is read on
+  your machine, so searching `invoice 4471` finds the screenshot it was in, and
+  `Ctrl+T` → Text from image pastes the words.
+- **QR codes.** `Ctrl+Q` shows a clip as a QR code, to pick it up with your
+  phone's camera without sending it anywhere.
 - **Search like a developer.** `app:Code type:code is:pinned "exact phrase"`.
 - **Quiet.** 0.02% CPU and about 31 MB of memory when idle, measured.
 - **Password-manager copies are never recorded.**
 
 None of this is taken on trust: [about 30 behaviours were checked by running the
-app](#what-was-verified-on-windows-11), on top of 121 automated tests.
+app](#what-was-verified-on-windows-11), on top of 147 automated tests.
 
 Windows only for now. The macOS and Linux code is written but has never been
 compiled on those platforms.
@@ -184,9 +191,19 @@ it never touches the database. `commands::search_items` is the only caller.
 
 ## Transforming on the way out
 
-`Ctrl+T` opens a "paste as" menu for the selected item: prettify or minify JSON,
-base64 and URL encode/decode, upper/lower/Title/snake/kebab case, trim, join
-lines. Enter pastes the result, `Ctrl+Enter` copies it.
+`Ctrl+T` opens a "paste as" menu for the selected item: plain text, prettify or
+minify JSON, base64 and URL encode/decode, upper/lower/Title/snake/kebab case,
+trim, join lines. Enter pastes the result, `Ctrl+Enter` copies it.
+
+**Formatting.** On Windows, a copy that carries formatting (the `HTML Format`
+a browser, Word or most editors put next to the text) is stored with it, and
+Enter pastes it back formatted — the preview shows a *formatted* chip. Most apps
+use `Ctrl+Shift+V` for "paste without formatting", and Cliptack takes that key
+to open the panel, so **Plain text** stands in for it: it is the first entry
+in the menu for anything that would paste formatted, notes included (a note's
+plain text is its words, without the Markdown). Formatting over 1 MB is dropped
+and the text kept. Search runs over the text, the panel never renders the HTML,
+and exports carry the text only.
 
 **The stored item never changes.** A transform rewrites only what reaches the
 clipboard for that one paste; the history keeps what you actually copied.
@@ -206,6 +223,41 @@ Base64 and percent-encoding are hand-rolled in `src/transform.rs` rather than
 pulled in as crates — a few lines each, in a project that already hand-rolls its
 DIB decoding, and one fewer dependency in a tree whose selling point is what is
 *not* in it.
+
+## Text in screenshots
+
+Every image clip is read for text after it is captured, and the words go into
+the search index next to its title, so a screenshot is found by what was in it.
+The preview shows the text under the picture, and `Ctrl+T` → **Text from image**
+pastes it as plain text.
+
+All of it happens on this machine. On Windows the engine is the one built into
+Windows 10 and later (`Windows.Media.Ocr`), in whichever languages are installed
+under Settings → Time & language. On macOS and Linux — and on a Windows install
+with no OCR language — Cliptack uses the `tesseract` command if it is installed
+(`brew install tesseract`, `apt install tesseract-ocr`), looking in the usual
+install locations as well as `PATH`. With neither, images are captured exactly
+as before; they just have no text to search.
+
+Reading runs one image at a time in the background, never on the clipboard
+path: a new image is read straight after it lands, and images captured before
+this existed are worked through newest first, starting 20 seconds after launch.
+Each is read once — an image with no text is remembered as having none — and
+reading it does not move it in the list. A sample screenshot read by the Windows
+engine took 250 ms. Small snips are doubled in size first, since a line of screen
+text sits near the engines' minimum glyph height, and transparency is flattened
+onto white.
+
+## QR codes
+
+`Ctrl+Q` shows the selected item as a QR code: a clip's text, a note's words
+(without the Markdown), or the text read out of an image. Point a phone's camera
+at it; nothing is sent anywhere. Credentials and copied files are never shown,
+and text over about 2,900 bytes — the most a QR code holds — says so rather than
+failing silently. The code is always drawn black on white, which more phone
+scanners read than a light-on-dark one, and it closes whenever the panel is
+reopened. The tests draw a code exactly as the panel does and decode it with an
+independent decoder to prove it scans.
 
 ## Pin to screen
 
@@ -576,6 +628,9 @@ than calling `invoke` from a component.
 - macOS is written against the documented AppKit API but has not been built or
   run on hardware.
 - Paste-on-Enter is Windows-only; macOS and Linux fall back to copying.
+- Text in screenshots on macOS and Linux depends on `tesseract` being
+  installed, and that path has only been tested for "not installed" here. The
+  macOS and Linux formatting capture has not been built or run either.
 - Secrets are only encrypted on Windows. On macOS and Linux they are plaintext
   at rest, which the settings panel warns about.
 - `tags` and `item_tags` exist in the schema with no UI behind them.

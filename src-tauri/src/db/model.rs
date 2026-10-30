@@ -18,8 +18,8 @@ impl ItemKind {
 }
 
 /// Result of `detect::classify`, plus the kinds the classifier never emits on
-/// its own (`Image` is set by the watcher, `Markdown` by the note editor,
-/// `Credential` by `save_credential`).
+/// its own (`Image` and `Files` are set by the watcher, `Markdown` by the note
+/// editor, `Credential` by `save_credential`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContentType {
@@ -33,6 +33,9 @@ pub enum ContentType {
     Text,
     Markdown,
     Credential,
+    /// Files copied in the file manager. `content` holds their paths, one per
+    /// line -- a reference to where they were, never the files themselves.
+    Files,
 }
 
 impl ContentType {
@@ -48,6 +51,7 @@ impl ContentType {
             ContentType::Text => "text",
             ContentType::Markdown => "markdown",
             ContentType::Credential => "credential",
+            ContentType::Files => "files",
         }
     }
 }
@@ -55,6 +59,9 @@ impl ContentType {
 /// The `content_type` string that marks an item as a credential. Compared
 /// against `Item.content_type`, which is a plain `String` off the row.
 pub const CREDENTIAL: &str = "credential";
+
+/// The `content_type` string of a copied-files item.
+pub const FILES: &str = "files";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -75,6 +82,14 @@ pub struct Item {
     /// `updated_at`, which also moves when the watcher re-sees the content.
     pub use_count: i64,
     pub last_used_at: Option<i64>,
+    /// Whether the copy carried formatting. The HTML itself stays in the
+    /// database: the panel never renders it, and every search would otherwise
+    /// haul it along for nothing. `queries::get_html` reads it at paste time.
+    pub has_html: bool,
+    /// The words read out of an image clip by `crate::ocr`. `None` until it has
+    /// been read (and always, for anything that is not an image); empty when
+    /// it was read and held no text.
+    pub ocr_text: Option<String>,
 }
 
 impl Item {
@@ -97,11 +112,28 @@ impl Item {
             folder_id: row.try_get("folder_id")?,
             use_count: row.try_get("use_count")?,
             last_used_at: row.try_get("last_used_at")?,
+            has_html: row.try_get::<i64, _>("has_html")? != 0,
+            ocr_text: row.try_get("ocr_text")?,
         })
     }
 
     pub fn is_credential(&self) -> bool {
         self.content_type == CREDENTIAL
+    }
+
+    pub fn is_files(&self) -> bool {
+        self.content_type == FILES
+    }
+
+    /// The paths of a copied-files item, in the order they were copied.
+    pub fn file_paths(&self) -> Vec<std::path::PathBuf> {
+        self.content
+            .as_deref()
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(std::path::PathBuf::from)
+            .collect()
     }
 }
 
@@ -117,6 +149,8 @@ pub struct NewItem {
     pub source_app: Option<String>,
     pub title: Option<String>,
     pub folder_id: Option<String>,
+    /// The clipboard's HTML fragment, for a clip copied with formatting.
+    pub html: Option<String>,
 }
 
 /// What narrows a search. The chips in the panel set these directly; the query

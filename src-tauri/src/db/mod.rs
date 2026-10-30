@@ -3,8 +3,10 @@ pub mod queries;
 pub mod retention;
 
 use anyhow::{Context, Result};
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
-use sqlx::SqlitePool;
+use sqlx::sqlite::{
+    SqliteConnectOptions, SqliteConnection, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous,
+};
+use sqlx::{Connection, SqlitePool};
 use std::path::{Path, PathBuf};
 
 /// Numbered migrations, embedded at compile time so a packaged build carries no
@@ -18,6 +20,8 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("0005_power", include_str!("../../migrations/0005_power.sql")),
     ("0006_stickies", include_str!("../../migrations/0006_stickies.sql")),
     ("0007_sticky_color", include_str!("../../migrations/0007_sticky_color.sql")),
+    ("0008_rich_text", include_str!("../../migrations/0008_rich_text.sql")),
+    ("0009_image_text", include_str!("../../migrations/0009_image_text.sql")),
 ];
 
 /// Shared handle stored in Tauri state. Holds the one pool the whole process
@@ -58,13 +62,26 @@ pub(crate) async fn open(app_data_dir: &Path, file: &str) -> Result<Db> {
         .foreign_keys(true)
         .busy_timeout(std::time::Duration::from_secs(5));
 
+    // Migrate on a connection of its own, and only then open the pool. A pool
+    // connection that is already open while a migration changes the schema can
+    // keep a stale view of it: measured with the pool opened first, ~60% of
+    // DELETEs on `items` failed with "no such table: items" under parallel load,
+    // and 0% with any of a single connection, no FTS, or the pool opened after.
+    // In the app that is an upgrade that adds a migration, with the retention
+    // purge's hard delete failing for the rest of the session.
+    {
+        let mut conn = SqliteConnection::connect_with(&opts)
+            .await
+            .context("opening sqlite for migrations")?;
+        run_migrations(&mut conn).await?;
+        conn.close().await.context("closing the migration connection")?;
+    }
+
     let pool = SqlitePoolOptions::new()
         .max_connections(4)
         .connect_with(opts)
         .await
         .context("opening sqlite pool")?;
-
-    run_migrations(&pool).await?;
 
     Ok(Db { pool, blob_dir })
 }
@@ -72,14 +89,14 @@ pub(crate) async fn open(app_data_dir: &Path, file: &str) -> Result<Db> {
 /// Applies any migration whose name is not yet in `_migrations`. Each file runs
 /// inside its own transaction, so a failure part-way leaves the database on the
 /// last fully applied version rather than half-migrated.
-async fn run_migrations(pool: &SqlitePool) -> Result<()> {
+async fn run_migrations(conn: &mut SqliteConnection) -> Result<()> {
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS _migrations (
            name       TEXT PRIMARY KEY,
            applied_at INTEGER NOT NULL
          )",
     )
-    .execute(pool)
+    .execute(&mut *conn)
     .await
     .context("creating _migrations table")?;
 
@@ -87,13 +104,13 @@ async fn run_migrations(pool: &SqlitePool) -> Result<()> {
         let already: Option<(String,)> =
             sqlx::query_as("SELECT name FROM _migrations WHERE name = ?1")
                 .bind(name)
-                .fetch_optional(pool)
+                .fetch_optional(&mut *conn)
                 .await?;
         if already.is_some() {
             continue;
         }
 
-        let mut tx = pool.begin().await?;
+        let mut tx = conn.begin().await?;
         // Migration files hold several statements; sqlx executes a multi-statement
         // string only through the raw executor, so feed it the whole file.
         sqlx::raw_sql(sql)
@@ -128,6 +145,7 @@ mod tests {
 
     fn clip(title: &str, content: &str) -> NewItem {
         NewItem {
+            html: None,
             kind: ItemKind::Clip,
             content_type: ContentType::Text,
             content: Some(content.to_string()),
@@ -166,8 +184,81 @@ mod tests {
                 "0005_power",
                 "0006_stickies",
                 "0007_sticky_color",
+                "0008_rich_text",
+                "0009_image_text",
             ]
         );
+    }
+
+    /// An image is found by the words in it once the OCR worker has read it,
+    /// is offered to the worker exactly once, and reading it does not move it
+    /// in the list.
+    #[tokio::test]
+    async fn image_text_is_searchable_and_read_once() {
+        let (db, _dir) = fresh_db().await;
+        let shot = queries::insert_item(
+            &db.pool,
+            NewItem {
+                content_type: ContentType::Image,
+                content: None,
+                blob_path: Some("ab/abc.png".into()),
+                ..clip("Image (12 KB)", "")
+            },
+            1,
+        )
+        .await
+        .expect("image");
+        queries::insert_item(&db.pool, clip("later text", "unrelated"), 2).await.expect("clip");
+
+        assert_eq!(
+            queries::next_image_without_text(&db.pool).await.expect("next"),
+            Some((shot.id.clone(), "ab/abc.png".to_string()))
+        );
+        assert!(search_titles(&db, "invoice", &Default::default()).await.is_empty());
+
+        queries::set_image_text(&db.pool, &shot.id, "Invoice 4471\nTotal due").await.expect("set");
+        assert_eq!(search_titles(&db, "invoice", &Default::default()).await, ["Image (12 KB)"]);
+        assert_eq!(search_titles(&db, "4471", &Default::default()).await, ["Image (12 KB)"]);
+        assert_eq!(queries::next_image_without_text(&db.pool).await.expect("next"), None);
+
+        // Still second: reading the image is not a use of it.
+        assert_eq!(search_titles(&db, "", &Default::default()).await, ["later text", "Image (12 KB)"]);
+        let got = queries::get(&db.pool, &shot.id).await.expect("get").expect("row");
+        assert_eq!(got.ocr_text.as_deref(), Some("Invoice 4471\nTotal due"));
+    }
+
+    /// Formatting is stored, flagged on the item without being sent with it,
+    /// and follows the latest copy of the same text -- including a later plain
+    /// copy, which clears it.
+    #[tokio::test]
+    async fn clip_formatting_round_trips_and_follows_the_latest_copy() {
+        let (db, _dir) = fresh_db().await;
+        let rich = NewItem {
+            hash: Some("h-bold".into()),
+            html: Some("<b>Bold</b> words".into()),
+            ..clip("rich", "Bold words")
+        };
+        let item = match queries::upsert_by_hash(&db.pool, rich).await.expect("insert") {
+            queries::Upsert::Inserted(item) => item,
+            queries::Upsert::Bumped(_) => panic!("first copy should insert"),
+        };
+        assert!(item.has_html);
+        let found = queries::get(&db.pool, &item.id).await.expect("get").expect("row");
+        assert!(found.has_html);
+        assert_eq!(
+            queries::get_html(&db.pool, &item.id).await.expect("html").as_deref(),
+            Some("<b>Bold</b> words")
+        );
+        // Search still runs over the text, not the markup.
+        assert_eq!(search_titles(&db, "bold", &Default::default()).await, ["rich"]);
+
+        let plain = NewItem { hash: Some("h-bold".into()), ..clip("rich", "Bold words") };
+        assert!(matches!(
+            queries::upsert_by_hash(&db.pool, plain).await.expect("bump"),
+            queries::Upsert::Bumped(_)
+        ));
+        assert!(!queries::get(&db.pool, &item.id).await.expect("get").expect("row").has_html);
+        assert_eq!(queries::get_html(&db.pool, &item.id).await.expect("html"), None);
     }
 
     /// The load-bearing one. `0003` runs ALTER TABLE ADD COLUMN against `items`,
@@ -352,6 +443,7 @@ mod tests {
         queries::set_pinned(&db.pool, &pinned.id, true).await.expect("pin");
 
         let note = NewItem {
+            html: None,
             kind: ItemKind::Note,
             content_type: ContentType::Markdown,
             content: Some("written by hand".into()),
@@ -382,6 +474,7 @@ mod tests {
         let cred = queries::insert_item(
             &db.pool,
             NewItem {
+                html: None,
                 kind: ItemKind::Note,
                 content_type: ContentType::Credential,
                 content: Some(r#"{"username":"vnathan"}"#.to_string()),
@@ -435,6 +528,7 @@ mod tests {
         let cred = queries::insert_item(
             &db.pool,
             NewItem {
+                html: None,
                 kind: ItemKind::Note,
                 content_type: ContentType::Credential,
                 content: Some(r#"{"username":"vnathan"}"#.to_string()),
@@ -522,6 +616,7 @@ mod tests {
         let note = queries::insert_item(
             &source.pool,
             NewItem {
+                html: None,
                 kind: ItemKind::Note,
                 content_type: ContentType::Markdown,
                 content: Some("# heading\nbody".to_string()),
@@ -541,6 +636,7 @@ mod tests {
         let cred = queries::insert_item(
             &source.pool,
             NewItem {
+                html: None,
                 kind: ItemKind::Note,
                 content_type: ContentType::Credential,
                 content: Some(r#"{"username":"vnathan"}"#.to_string()),
@@ -567,6 +663,7 @@ mod tests {
         queries::insert_item(
             &source.pool,
             NewItem {
+                html: None,
                 kind: ItemKind::Clip,
                 content_type: ContentType::Image,
                 content: None,
@@ -634,6 +731,7 @@ mod tests {
         let cred = queries::insert_item(
             &db.pool,
             NewItem {
+                html: None,
                 kind: ItemKind::Note,
                 content_type: ContentType::Credential,
                 content: Some(r#"{"username":"vnathan"}"#.to_string()),
@@ -672,6 +770,7 @@ mod tests {
         let cred = queries::insert_item(
             &db.pool,
             NewItem {
+                html: None,
                 kind: ItemKind::Note,
                 content_type: ContentType::Credential,
                 content: Some(r#"{"username":"vnathan"}"#.to_string()),
@@ -725,6 +824,7 @@ mod tests {
         let cred = queries::insert_item(
             &db.pool,
             NewItem {
+                html: None,
                 kind: ItemKind::Note,
                 content_type: ContentType::Credential,
                 content: Some("{}".to_string()),

@@ -13,6 +13,7 @@ const TYPE_LABEL: Record<ContentType, string> = {
   text: "text",
   markdown: "note",
   credential: "cred",
+  files: "file",
 };
 
 interface Props {
@@ -71,8 +72,9 @@ export const ResultRow = memo(function ResultRow({
       {item.pinned && <PinIcon />}
 
       {/* Not offered on a credential at all, rather than offered and refused:
-          a password is never put on screen, so there is no choice to make. */}
-      {item.contentType !== "credential" && (
+          a password is never put on screen, so there is no choice to make.
+          Nor on copied files, which a sticky could only show as paths. */}
+      {item.contentType !== "credential" && item.contentType !== "files" && (
         <button
           onClick={(e) => {
             e.stopPropagation();
@@ -120,6 +122,13 @@ function Preview({ item }: { item: Item }) {
   }
   if (item.contentType === "image" && item.blobPath) {
     return <Thumbnail relPath={item.blobPath} />;
+  }
+  if (item.contentType === "files") {
+    return (
+      <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded border border-edge bg-panelalt text-zinc-400">
+        <FileIcon />
+      </div>
+    );
   }
   if (item.contentType === "hex_color" && item.content) {
     const color = item.content.trim().startsWith("#")
@@ -190,6 +199,23 @@ function KeyIcon() {
     >
       <circle cx="8" cy="15" r="4" />
       <path d="M10.9 12.1L20 3M17 6l2 2M14 9l2 2" />
+    </svg>
+  );
+}
+
+function FileIcon() {
+  return (
+    <svg
+      viewBox="0 0 16 16"
+      className="h-[15px] w-[15px]"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.5"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M4 1.5h5L12.5 5v9.5h-8.5Z" />
+      <path d="M9 1.5V5h3.5" />
     </svg>
   );
 }

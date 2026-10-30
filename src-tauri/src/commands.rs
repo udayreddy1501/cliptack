@@ -13,6 +13,7 @@ use crate::db::{model::now_millis, queries};
 use crate::detect;
 use crate::note_html;
 use crate::paste::{self, PasteStatus};
+use crate::qr;
 use crate::query;
 use crate::secret;
 use crate::settings::{self, Settings};
@@ -81,17 +82,63 @@ pub async fn transforms_for(
         .map_err(err("load failed"))?
         .ok_or_else(|| "item no longer exists".to_string())?;
 
-    // An image has no text to transform, and a credential's content is its JSON
-    // body rather than anything the user would want pasted.
-    if item.is_credential() || item.blob_path.is_some() {
+    // A credential's content is its JSON body rather than anything the user
+    // would want pasted.
+    if item.is_credential() {
         return Ok(Vec::new());
     }
+    // Copied files have one: their paths, for a box that wants text.
+    if item.is_files() {
+        let t = Transform::FilePaths;
+        return Ok(vec![TransformOption { id: t, label: t.label() }]);
+    }
+    // An image has one: its text, once the OCR worker has found some.
+    if item.blob_path.is_some() {
+        let has_text = item.ocr_text.as_deref().is_some_and(|t| !t.is_empty());
+        return Ok(has_text
+            .then(|| TransformOption { id: Transform::ImageText, label: Transform::ImageText.label() })
+            .into_iter()
+            .collect());
+    }
 
+    // A note pastes formatted too: its Markdown goes out rendered as HTML.
+    let formatted = item.has_html || item.kind == ItemKind::Note.as_str();
     let content = item.content.unwrap_or_default();
-    Ok(transform::applicable_to(&content)
+    Ok(transform::applicable_to(&content, formatted)
         .into_iter()
         .map(|t| TransformOption { id: t, label: t.label() })
         .collect())
+}
+
+/// The item as a QR code: a clip's text, a note's words (not its Markdown), or
+/// the text read out of an image. Never a credential -- a code on screen is
+/// readable by any camera in the room.
+#[tauri::command]
+pub async fn qr_code(state: State<'_, AppState>, id: String) -> CmdResult<qr::QrMatrix> {
+    let item = queries::get(&state.db.pool, &id)
+        .await
+        .map_err(err("load failed"))?
+        .ok_or_else(|| "item no longer exists".to_string())?;
+
+    if item.is_credential() {
+        return Err("Credentials are never shown as a QR code".into());
+    }
+    // A path on this PC means nothing to a phone.
+    if item.is_files() {
+        return Err("Copied files cannot be shown as a QR code".into());
+    }
+    let text = if item.blob_path.is_some() {
+        item.ocr_text.filter(|t| !t.is_empty()).ok_or("No text was found in this image")?
+    } else if item.kind == ItemKind::Note.as_str() {
+        note_html::to_plain(item.content.as_deref().unwrap_or_default())
+    } else {
+        item.content.unwrap_or_default()
+    };
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("Nothing to put in a QR code".into());
+    }
+    qr::encode(text)
 }
 
 #[derive(serde::Serialize)]
@@ -119,7 +166,7 @@ pub async fn copy_item(
     transform: Option<Transform>,
 ) -> CmdResult<()> {
     let item = load_copyable(&state, &id).await?;
-    let html = note_html(&item, transform);
+    let html = rich_html(&state, &item, transform).await;
     let item = apply_transform(item, transform)?;
     write_item_to_clipboard(state.db.blob_dir.clone(), state.self_copy.clone(), item, html).await?;
     record_use(&state, &id).await;
@@ -140,7 +187,7 @@ pub async fn paste_item(
     transform: Option<Transform>,
 ) -> CmdResult<PasteStatus> {
     let item = load_copyable(&state, &id).await?;
-    let html = note_html(&item, transform);
+    let html = rich_html(&state, &item, transform).await;
     let item = apply_transform(item, transform)?;
     write_item_to_clipboard(state.db.blob_dir.clone(), state.self_copy.clone(), item, html).await?;
     record_use(&state, &id).await;
@@ -152,23 +199,61 @@ pub async fn paste_item(
 fn apply_transform(mut item: Item, transform: Option<Transform>) -> CmdResult<Item> {
     let Some(t) = transform else { return Ok(item) };
 
-    if item.blob_path.is_some() {
-        return Err("images cannot be transformed".to_string());
+    if item.is_files() {
+        if t != Transform::FilePaths {
+            return Err("copied files can only be pasted as their paths".to_string());
+        }
+        // The paths are already the content; what changes is that they go out
+        // as text rather than as the files.
+        item.content_type = ContentType::Text.as_str().to_string();
+        return Ok(item);
+    }
+    if t == Transform::FilePaths {
+        return Err("only copied files have paths to paste".to_string());
     }
 
-    let source = item.content.unwrap_or_default();
+    if item.blob_path.is_some() {
+        if t != Transform::ImageText {
+            return Err("images cannot be transformed".to_string());
+        }
+        // The picture is swapped for its words, so what lands is plain text.
+        let text = item.ocr_text.take().filter(|t| !t.is_empty());
+        item.content = Some(text.ok_or_else(|| "no text was found in this image".to_string())?);
+        item.blob_path = None;
+        return Ok(item);
+    }
+    if t == Transform::ImageText {
+        return Err("only an image has text to read out of it".to_string());
+    }
+
+    let mut source = item.content.take().unwrap_or_default();
+    // A note's plain text is its words, not its Markdown source.
+    if t == Transform::PlainText && item.kind == ItemKind::Note.as_str() {
+        source = note_html::to_plain(&source);
+    }
     item.content = Some(transform::apply(t, &source).map_err(|e| format!("{}: {e}", t.label()))?);
     Ok(item)
 }
 
-/// A note also goes on the clipboard as HTML, so it pastes formatted into
-/// anything that takes rich text. Not once transformed: "paste as" output is
-/// meant to arrive exactly as shown, and it is no longer the note's Markdown.
-fn note_html(item: &Item, transform: Option<Transform>) -> Option<String> {
-    if transform.is_some() || item.kind != ItemKind::Note.as_str() {
+/// The formatting that goes on the clipboard next to the text, so the item
+/// pastes formatted into anything that takes rich text: a note rendered from
+/// its Markdown, or the HTML a clip was copied with. Not once transformed:
+/// "paste as" output is meant to arrive exactly as shown.
+async fn rich_html(state: &AppState, item: &Item, transform: Option<Transform>) -> Option<String> {
+    if transform.is_some() {
         return None;
     }
-    item.content.as_deref().filter(|c| !c.trim().is_empty()).map(note_html::render)
+    if item.kind == ItemKind::Note.as_str() {
+        return item.content.as_deref().filter(|c| !c.trim().is_empty()).map(note_html::render);
+    }
+    if !item.has_html {
+        return None;
+    }
+    // Losing the formatting must not lose the paste: the text still goes.
+    queries::get_html(&state.db.pool, &item.id).await.unwrap_or_else(|e| {
+        tracing::debug!(id = %item.id, error = %e, "could not load clip formatting");
+        None
+    })
 }
 
 /// Usage tracking is best-effort: failing to count a use must never fail the
@@ -205,6 +290,20 @@ async fn write_item_to_clipboard(
     // runtime's worker threads.
     tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
         let mut cb = arboard::Clipboard::new().map_err(|e| format!("clipboard unavailable: {e}"))?;
+
+        if item.is_files() {
+            // Only what is still there. A partial set pastes what it can; the
+            // preview already marks the rest as missing.
+            let paths = existing_paths(item.file_paths());
+            if paths.is_empty() {
+                return Err("these files are no longer where they were copied from".to_string());
+            }
+            // Keyed on what is actually written, so a partial set comes back
+            // as our own write rather than as a new, smaller entry.
+            guard.expect(crate::clipboard::files_hash(&crate::clipboard::files_content(&paths)));
+            return crate::clipboard::put_files(&mut cb, &paths)
+                .map_err(|e| format!("could not put the files on the clipboard: {e}"));
+        }
 
         match item.blob_path.as_deref() {
             Some(rel) => {
@@ -597,6 +696,9 @@ pub async fn open_sticky(app: AppHandle, state: State<'_, AppState>, id: String)
     if item.is_credential() {
         return Err("Credentials cannot be pinned to the screen".to_string());
     }
+    if item.is_files() {
+        return Err("Copied files cannot be pinned to the screen".to_string());
+    }
 
     let title = item.title.as_deref().unwrap_or("Cliptack");
     match sticky::open_window(&app, &id, title, None, false)? {
@@ -841,6 +943,7 @@ pub async fn save_credential(
                 source_app: None,
                 title: Some(title),
                 folder_id,
+                html: None,
             },
             now_millis(),
         )
@@ -1076,6 +1179,113 @@ pub async fn read_blob(state: State<'_, AppState>, rel_path: String) -> CmdResul
     }
     let full = state.db.blob_dir.join(&rel_path);
     tokio::fs::read(&full).await.map_err(err("could not read image"))
+}
+
+/// The paths of a copied-files item that still exist, in their original order.
+fn existing_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    paths.into_iter().filter(|p| p.exists()).collect()
+}
+
+/// One file of a copied-files item, as the preview lists it.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileStatus {
+    pub path: String,
+    pub exists: bool,
+    pub is_dir: bool,
+    /// Bytes, for a file that exists. Folders are not summed: that would walk
+    /// the whole tree to show one number.
+    pub size: Option<u64>,
+}
+
+/// Whether each file of a copied-files item is still where it was. Asked when
+/// the item is previewed, so moving a file is noticed without any watching.
+#[tauri::command]
+pub async fn file_status(state: State<'_, AppState>, id: String) -> CmdResult<Vec<FileStatus>> {
+    let item = queries::get(&state.db.pool, &id)
+        .await
+        .map_err(err("load failed"))?
+        .ok_or_else(|| "item no longer exists".to_string())?;
+    if !item.is_files() {
+        return Err("this item is not a set of files".to_string());
+    }
+    // A sleeping drive or a network share can take seconds to answer.
+    tauri::async_runtime::spawn_blocking(move || {
+        item.file_paths()
+            .into_iter()
+            .map(|p| {
+                let meta = std::fs::metadata(&p).ok();
+                FileStatus {
+                    path: p.to_string_lossy().into_owned(),
+                    exists: meta.is_some(),
+                    is_dir: meta.as_ref().is_some_and(|m| m.is_dir()),
+                    size: meta.filter(|m| m.is_file()).map(|m| m.len()),
+                }
+            })
+            .collect()
+    })
+    .await
+    .map_err(err("file check failed"))
+}
+
+/// Opens the file manager on one file of a copied-files item, with it selected.
+/// Only a path the item actually holds is accepted: this must not become a way
+/// for the webview to open arbitrary locations.
+#[tauri::command]
+pub async fn show_file_in_folder(state: State<'_, AppState>, id: String, path: String) -> CmdResult<()> {
+    let item = queries::get(&state.db.pool, &id)
+        .await
+        .map_err(err("load failed"))?
+        .ok_or_else(|| "item no longer exists".to_string())?;
+    let path = item
+        .file_paths()
+        .into_iter()
+        .find(|p| p.to_string_lossy() == path)
+        .ok_or_else(|| "that file is not part of this item".to_string())?;
+    if !path.exists() {
+        return Err("that file is no longer there".to_string());
+    }
+    reveal_in_file_manager(&path).map_err(err("could not open the folder"))
+}
+
+#[cfg(windows)]
+fn reveal_in_file_manager(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    // Explorer parses its own command line: `/select,` and the quoted path must
+    // reach it exactly like this, which the default argument quoting would not do.
+    std::process::Command::new("explorer")
+        .raw_arg(format!("/select,\"{}\"", path.display()))
+        .spawn()
+        .map(drop)
+}
+
+#[cfg(target_os = "macos")]
+fn reveal_in_file_manager(path: &std::path::Path) -> std::io::Result<()> {
+    std::process::Command::new("open").arg("-R").arg(path).spawn().map(drop)
+}
+
+/// No portable "select this file" on Linux; the folder that holds it is the
+/// closest every file manager understands.
+#[cfg(target_os = "linux")]
+fn reveal_in_file_manager(path: &std::path::Path) -> std::io::Result<()> {
+    let dir = if path.is_dir() { path } else { path.parent().unwrap_or(path) };
+    std::process::Command::new("xdg-open").arg(dir).spawn().map(drop)
+}
+
+#[cfg(test)]
+mod files_tests {
+    use super::existing_paths;
+
+    #[test]
+    fn missing_paths_are_dropped_and_order_kept() {
+        let dir = std::env::temp_dir().join(format!("cliptack-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, gone, b) = (dir.join("a.txt"), dir.join("gone.txt"), dir.join("sub"));
+        std::fs::write(&a, "a").unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        assert_eq!(existing_paths(vec![b.clone(), gone, a.clone()]), vec![b, a]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
 
 /* -- export / import -------------------------------------------------------- */

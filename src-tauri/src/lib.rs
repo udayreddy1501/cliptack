@@ -7,7 +7,9 @@ mod db;
 mod detect;
 mod legacy;
 mod note_html;
+mod ocr;
 mod paste;
+mod qr;
 mod query;
 mod secret;
 mod settings;
@@ -140,6 +142,9 @@ pub fn run() {
 
             sticky::restore_all(handle.clone(), db.clone());
             sticky::warm_up(&handle);
+            // Managed before the watcher starts, which nudges it for every
+            // image it records.
+            app.manage(ocr::spawn(handle.clone(), db.clone()));
             clipboard::spawn(handle.clone(), db.clone(), self_copy, capture_gate);
             db::retention::spawn(db);
 
@@ -181,6 +186,7 @@ pub fn run() {
             commands::transforms_for,
             commands::get_item,
             commands::copy_item,
+            commands::qr_code,
             commands::paste_item,
             commands::delete_item,
             commands::restore_item,
@@ -207,6 +213,8 @@ pub fn run() {
             commands::get_sticky_color,
             commands::set_sticky_color,
             commands::read_blob,
+            commands::file_status,
+            commands::show_file_in_folder,
             commands::list_folders,
             commands::create_folder,
             commands::rename_folder,

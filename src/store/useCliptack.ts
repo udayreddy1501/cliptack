@@ -3,6 +3,7 @@ import * as ipc from "../lib/ipc";
 import {
   emptyFilters,
   isCredential,
+  isFiles,
   TYPE_CHIPS,
   type ContentType,
   type CredentialDraft,
@@ -10,6 +11,7 @@ import {
   type Folder,
   type Item,
   type MatchCount,
+  type QrMatrix,
   type Settings,
   type TransformOption,
   type TypeChipId,
@@ -91,6 +93,10 @@ interface CliptackState {
   openTransforms: () => Promise<void>;
   closeTransforms: () => void;
   applyTransform: (transformId: string, paste: boolean) => Promise<void>;
+  /** Ctrl+Q: the selection as a QR code. null when closed. */
+  qr: { title: string; matrix: QrMatrix } | null;
+  openQr: () => Promise<void>;
+  closeQr: () => void;
   pinSelected: () => Promise<void>;
   /** Ctrl+O and the row's pop-out button. Both land on `popOut`. */
   popOutSelected: () => Promise<void>;
@@ -181,6 +187,7 @@ export const useCliptack = create<CliptackState>((set, get) => ({
 
   revealedPassword: null,
   transforms: null,
+  qr: null,
   lastDeleted: null,
 
   settings: null,
@@ -326,7 +333,14 @@ export const useCliptack = create<CliptackState>((set, get) => ({
     try {
       const transforms = await ipc.transformsFor(item.id);
       if (transforms.length === 0) {
-        set({ error: "Nothing to transform on this item" });
+        set({
+          error:
+            item.contentType === "image"
+              ? item.ocrText === null
+                ? "This image has not been read for text yet"
+                : "No text was found in this image"
+              : "Nothing to transform on this item",
+        });
         return;
       }
       set({ transforms, error: null });
@@ -337,6 +351,23 @@ export const useCliptack = create<CliptackState>((set, get) => ({
 
   closeTransforms() {
     if (get().transforms !== null) set({ transforms: null });
+  },
+
+  /** Rust decides what goes in the code, and says why when nothing can. */
+  async openQr() {
+    const { items, selected } = get();
+    const item = items[selected];
+    if (!item) return;
+    try {
+      const matrix = await ipc.qrCode(item.id);
+      set({ qr: { title: item.title || "(untitled)", matrix }, error: null });
+    } catch (e) {
+      set({ error: String(e) });
+    }
+  },
+
+  closeQr() {
+    if (get().qr !== null) set({ qr: null });
   },
 
   /**
@@ -522,6 +553,10 @@ export const useCliptack = create<CliptackState>((set, get) => ({
     const item = get().items.find((i) => i.id === id);
     if (item && isCredential(item)) {
       set({ error: "Credentials cannot be pinned to the screen" });
+      return;
+    }
+    if (item && isFiles(item)) {
+      set({ error: "Copied files cannot be pinned to the screen" });
       return;
     }
     try {

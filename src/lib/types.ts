@@ -12,7 +12,9 @@ export type ContentType =
   | "image"
   | "text"
   | "markdown"
-  | "credential";
+  | "credential"
+  /** Files copied in the file manager; `content` is their paths, one per line. */
+  | "files";
 
 export interface Item {
   id: string;
@@ -30,10 +32,35 @@ export interface Item {
   /** Times copied or pasted *out* of Cliptack — not the same as `updatedAt`. */
   useCount: number;
   lastUsedAt: number | null;
+  /** Copied with formatting, which goes back on paste. The HTML stays in Rust. */
+  hasHtml: boolean;
+  /**
+   * The words read out of an image clip. `null` until it has been read (and
+   * always for text); `""` when it was read and held no text.
+   */
+  ocrText: string | null;
+}
+
+/** A QR code as Rust encoded it: `width × width` modules, row-major, true = dark. */
+export interface QrMatrix {
+  width: number;
+  modules: boolean[];
 }
 
 /** True for items stored by the credential editor. */
 export const isCredential = (item: Item): boolean => item.contentType === "credential";
+
+/** True for a set of files copied in the file manager. */
+export const isFiles = (item: Item): boolean => item.contentType === "files";
+
+/** One file of a copied-files item, from `file_status`. */
+export interface FileStatus {
+  path: string;
+  exists: boolean;
+  isDir: boolean;
+  /** Bytes; `null` for a folder or a file that is gone. */
+  size: number | null;
+}
 
 export interface Folder {
   id: string;
@@ -163,6 +190,7 @@ export const TYPE_CHIPS = [
   { id: "cred", label: "Creds", types: ["credential"] },
   { id: "text", label: "Text", types: ["text", "json", "markdown"] },
   { id: "image", label: "Image", types: ["image"] },
+  { id: "file", label: "File", types: ["files"] },
   { id: "link", label: "Link", types: ["url", "email"] },
   { id: "code", label: "Code", types: ["code", "path", "hex_color"] },
 ] as const satisfies ReadonlyArray<{

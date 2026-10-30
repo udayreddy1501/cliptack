@@ -15,8 +15,20 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Transform {
-    /// Collapse all runs of whitespace and trim. The "paste as plain text" of a
-    /// world where we only have plain text to begin with.
+    /// The text without the formatting it was copied with -- what Ctrl+Shift+V
+    /// does in the apps Cliptack takes that key from. The text itself is
+    /// unchanged; any transform already keeps the HTML off the clipboard. For a
+    /// note, `commands` swaps the Markdown for its readable text first.
+    PlainText,
+    /// The words `crate::ocr` read out of an image clip, pasted as text. The
+    /// only transform an image takes; `commands` swaps the picture for its text
+    /// before anything here runs, so `apply` passes it through.
+    ImageText,
+    /// The paths of a copied-files item, as text, for a terminal or a chat box
+    /// that would take the files themselves as attachments. The only transform
+    /// a files item takes.
+    FilePaths,
+    /// Collapse all runs of whitespace and trim.
     Trim,
     JoinLines,
     UpperCase,
@@ -37,6 +49,9 @@ impl Transform {
     /// list of transforms and their names cannot drift apart.
     pub fn label(self) -> &'static str {
         match self {
+            Transform::PlainText => "Plain text (no formatting)",
+            Transform::ImageText => "Text from image",
+            Transform::FilePaths => "Paths as text",
             Transform::Trim => "Trim whitespace",
             Transform::JoinLines => "Join lines",
             Transform::UpperCase => "UPPER CASE",
@@ -72,8 +87,16 @@ impl Transform {
 /// The conditional ones are checked by trying cheaply rather than by guessing
 /// from the content type alone: a base64 string classifies as plain `text`, and
 /// JSON that failed to classify is still JSON if it parses.
-pub fn applicable_to(content: &str) -> Vec<Transform> {
+///
+/// `has_formatting` puts Plain text first: an item that would paste formatted
+/// is where you most often want it not to, and it is the entry that stands in
+/// for Ctrl+Shift+V.
+pub fn applicable_to(content: &str, has_formatting: bool) -> Vec<Transform> {
     let mut out: Vec<Transform> = Vec::new();
+
+    if has_formatting {
+        out.push(Transform::PlainText);
+    }
 
     if looks_like_json(content) {
         out.push(Transform::JsonPretty);
@@ -92,6 +115,7 @@ pub fn applicable_to(content: &str) -> Vec<Transform> {
 
 pub fn apply(t: Transform, input: &str) -> Result<String, String> {
     match t {
+        Transform::PlainText | Transform::ImageText | Transform::FilePaths => Ok(input.to_string()),
         Transform::Trim => Ok(input.split_whitespace().collect::<Vec<_>>().join(" ")),
         Transform::JoinLines => Ok(input
             .lines()
@@ -367,9 +391,9 @@ mod tests {
 
     #[test]
     fn menu_offers_json_only_for_json() {
-        let json = applicable_to(r#"{"a":1}"#);
+        let json = applicable_to(r#"{"a":1}"#, false);
         assert!(json.contains(&Transform::JsonPretty));
-        let prose = applicable_to("just some words here");
+        let prose = applicable_to("just some words here", false);
         assert!(!prose.contains(&Transform::JsonPretty));
     }
 
@@ -377,16 +401,24 @@ mod tests {
     /// right length -- the result would be mojibake and read as a bug.
     #[test]
     fn menu_offers_base64_decode_conservatively() {
-        assert!(applicable_to("aGVsbG8gd29ybGQ=").contains(&Transform::Base64Decode));
-        assert!(!applicable_to("hello there friend").contains(&Transform::Base64Decode));
-        assert!(!applicable_to("abcdefgh").contains(&Transform::Base64Decode));
-        assert!(!applicable_to("short").contains(&Transform::Base64Decode));
+        assert!(applicable_to("aGVsbG8gd29ybGQ=", false).contains(&Transform::Base64Decode));
+        assert!(!applicable_to("hello there friend", false).contains(&Transform::Base64Decode));
+        assert!(!applicable_to("abcdefgh", false).contains(&Transform::Base64Decode));
+        assert!(!applicable_to("short", false).contains(&Transform::Base64Decode));
     }
 
     #[test]
     fn menu_offers_url_decode_only_when_it_changes_something() {
-        assert!(applicable_to("a%20b").contains(&Transform::UrlDecode));
-        assert!(!applicable_to("plain text").contains(&Transform::UrlDecode));
+        assert!(applicable_to("a%20b", false).contains(&Transform::UrlDecode));
+        assert!(!applicable_to("plain text", false).contains(&Transform::UrlDecode));
+    }
+
+    #[test]
+    fn plain_text_is_offered_first_and_only_for_formatted_items() {
+        let rich = applicable_to("Bold words", true);
+        assert_eq!(rich.first(), Some(&Transform::PlainText));
+        assert!(!applicable_to("Bold words", false).contains(&Transform::PlainText));
+        assert_eq!(t(Transform::PlainText, "  as copied\n"), "  as copied\n");
     }
 
     /// Every transform must survive arbitrary input without panicking; the
@@ -396,7 +428,7 @@ mod tests {
         let long = "a".repeat(10_000);
         let inputs = ["", "   ", "\n\n", "🔑", "%", "=", "{", long.as_str()];
         for input in inputs {
-            for tr in applicable_to(input) {
+            for tr in applicable_to(input, true) {
                 let _ = apply(tr, input);
             }
         }

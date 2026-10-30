@@ -11,7 +11,7 @@
 //!
 //! | Operator | Effect |
 //! |---|---|
-//! | `type:` / `t:` | content type, or a chip alias (`link`, `text`, `image`, `code`, `cred`) |
+//! | `type:` / `t:` | content type, or a chip alias (`link`, `text`, `image`, `file`, `code`, `cred`) |
 //! | `app:` | source application |
 //! | `folder:` / `f:` | folder by name |
 //! | `is:pinned` `is:note` `is:clip` `is:credential` `is:unfiled` | flags |
@@ -54,6 +54,7 @@ fn expand_type(word: &str) -> Vec<String> {
         "code" => group(&["code", "path", "hex_color"]),
         "cred" | "credential" | "password" => group(&["credential"]),
         "image" | "img" => group(&["image"]),
+        "file" | "files" => group(&["files"]),
         "note" => group(&["markdown"]),
         // Anything else is taken as a literal content_type. A value that matches
         // no row simply returns nothing, which is the honest answer to
@@ -211,6 +212,12 @@ mod tests {
         assert_eq!(p.text, "deploy script");
         assert_eq!(p.filters.content_types, ["code", "path", "hex_color"]);
         assert_eq!(p.filters.source_apps, ["Code"]);
+    }
+
+    #[test]
+    fn file_alias_finds_copied_files() {
+        assert_eq!(parse("type:file report").filters.content_types, ["files"]);
+        assert_eq!(parse("t:files").filters.content_types, ["files"]);
     }
 
     #[test]

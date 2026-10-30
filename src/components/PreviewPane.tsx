@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { readBlob } from "../lib/ipc";
-import { isCredential, type Item } from "../lib/types";
+import { fileStatus, readBlob, showFileInFolder } from "../lib/ipc";
+import { isCredential, isFiles, type FileStatus, type Item } from "../lib/types";
 import { useCliptack } from "../store/useCliptack";
 import { CredentialCard } from "./CredentialCard";
 
@@ -44,6 +44,16 @@ export function PreviewPane() {
         >
           {isCredential(item) ? "cred" : item.kind === "note" ? "note" : item.contentType}
         </span>
+        {/* Only a chip: the body stays plain text. The HTML came off someone
+            else's clipboard and is never rendered in the panel. */}
+        {item.hasHtml && (
+          <span
+            className="shrink-0 rounded bg-panelalt px-1.5 py-0.5 text-[10px] uppercase tracking-wide text-zinc-500"
+            title="Pastes with its formatting. Ctrl+T → Plain text pastes it without"
+          >
+            formatted
+          </span>
+        )}
         {/* What `sort:used` ranks by. Shown only once it is non-zero, so a
             history full of "used 0×" does not add noise to every row. */}
         {item.useCount > 0 && (
@@ -82,7 +92,11 @@ function Body({ item }: { item: Item }) {
   }
 
   if (item.contentType === "image" && item.blobPath) {
-    return <ImageBody relPath={item.blobPath} />;
+    return <ImageBody relPath={item.blobPath} text={item.ocrText} />;
+  }
+
+  if (isFiles(item)) {
+    return <FilesBody item={item} />;
   }
 
   if (item.kind === "note") {
@@ -102,7 +116,7 @@ function Body({ item }: { item: Item }) {
 }
 
 /** Same object-URL discipline as the row thumbnails: revoked on unmount. */
-function ImageBody({ relPath }: { relPath: string }) {
+function ImageBody({ relPath, text }: { relPath: string; text: string | null }) {
   const [url, setUrl] = useState<string | null>(null);
   const [size, setSize] = useState<{ w: number; h: number } | null>(null);
 
@@ -142,8 +156,129 @@ function ImageBody({ relPath }: { relPath: string }) {
           {size.w} × {size.h} px
         </p>
       )}
+      {/* What search matched on, and what Ctrl+T pastes. Selectable, so a
+          single word can be copied out of it by hand. */}
+      {text && (
+        <div className="mt-3 border-t border-edge pt-2">
+          <p className="mb-1 text-[10px] uppercase tracking-wide text-zinc-500">Text in image</p>
+          <pre className="select-text whitespace-pre-wrap break-words font-mono text-[12px] leading-[1.6] text-zinc-300">
+            {text}
+          </pre>
+        </div>
+      )}
     </div>
   );
+}
+
+/**
+ * The one preview that asks Rust for something: whether each file is still
+ * there. Cliptack keeps the paths, not the files, so a moved or deleted file
+ * is noticed here rather than by watching the disk.
+ */
+function FilesBody({ item }: { item: Item }) {
+  const [status, setStatus] = useState<FileStatus[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    const check = () =>
+      void fileStatus(item.id)
+        .then((s) => !cancelled && setStatus(s))
+        .catch((e) => !cancelled && setError(String(e)));
+    setStatus(null);
+    setError(null);
+    check();
+    // The panel is hidden, not unmounted, so the same item can still be
+    // selected when it next opens -- after the file was moved in between.
+    window.addEventListener("focus", check);
+    return () => {
+      cancelled = true;
+      window.removeEventListener("focus", check);
+    };
+  }, [item.id, item.updatedAt]);
+
+  // Until the check answers, the paths alone: they are already in `content`.
+  const rows: FileStatus[] =
+    status ??
+    (item.content ?? "")
+      .split("\n")
+      .filter(Boolean)
+      .map((path) => ({ path, exists: true, isDir: false, size: null }));
+  const missing = status ? status.filter((s) => !s.exists).length : 0;
+
+  return (
+    <div>
+      {missing > 0 && (
+        <p className="mb-2 text-[11px] text-amber-400">
+          {missing === rows.length
+            ? rows.length === 1
+              ? "This file is no longer where it was copied from."
+              : "None of these are where they were copied from any more."
+            : `${missing} of ${rows.length} ${
+                missing === 1 ? "is no longer where it was" : "are no longer where they were"
+              } copied from. Pasting copies the rest.`}
+        </p>
+      )}
+      {error && <p className="mb-2 text-[11px] text-red-400">{error}</p>}
+      <ul className="space-y-1">
+        {rows.map((f) => {
+          const { name, dir } = splitPath(f.path);
+          return (
+            <li key={f.path} className="group/file flex items-center gap-2">
+              <div className="min-w-0 flex-1">
+                <div
+                  className={[
+                    "truncate text-[13px]",
+                    f.exists ? "text-zinc-200" : "text-zinc-600 line-through",
+                  ].join(" ")}
+                  title={f.path}
+                >
+                  {name}
+                </div>
+                <div className="truncate text-[11px] text-zinc-500" title={f.path}>
+                  {!f.exists && status ? "missing · " : ""}
+                  {f.isDir ? "folder · " : ""}
+                  {dir}
+                  {f.size !== null && <> · {formatBytes(f.size)}</>}
+                </div>
+              </div>
+              {f.exists && status && (
+                <button
+                  onClick={() =>
+                    void showFileInFolder(item.id, f.path).catch((e) => setError(String(e)))
+                  }
+                  className="shrink-0 rounded px-1.5 py-0.5 text-[11px] text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
+                >
+                  Show in folder
+                </button>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  );
+}
+
+/** Splits on either separator, so a path copied on any platform reads right. */
+function splitPath(path: string): { name: string; dir: string } {
+  const trimmed = path.replace(/[\\/]+$/, "");
+  const cut = Math.max(trimmed.lastIndexOf("\\"), trimmed.lastIndexOf("/"));
+  // A drive root ("D:\") has no name of its own; show it whole.
+  if (cut < 0 || trimmed.length === 0) return { name: path, dir: "" };
+  return { name: trimmed.slice(cut + 1), dir: trimmed.slice(0, cut + 1) };
+}
+
+function formatBytes(n: number): string {
+  if (n < 1024) return `${n} B`;
+  const units = ["KB", "MB", "GB", "TB"];
+  let v = n / 1024;
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i++;
+  }
+  return `${v < 10 ? v.toFixed(1) : Math.round(v)} ${units[i]}`;
 }
 
 function Hints({ item }: { item: Item }) {
@@ -162,14 +297,31 @@ function Hints({ item }: { item: Item }) {
       ? [
           ["↵", "copy"],
           ["Ctrl+⇧+E", "edit"],
+          ["Ctrl+Q", "QR"],
           ["Ctrl+M", "folder"],
           ["Ctrl+⌫", "delete"],
         ]
-      : [
-          ["↵", "copy"],
-          ["Ctrl+M", "folder"],
-          ["Ctrl+⌫", "delete"],
-        ];
+      : isFiles(item)
+        ? [
+            ["↵", "paste files"],
+            ["Ctrl+T", "as paths"],
+            ["Ctrl+M", "folder"],
+            ["Ctrl+⌫", "delete"],
+          ]
+      : item.contentType === "image"
+        ? [
+            ["↵", "copy"],
+            // Only once there is text: both act on it, not on the picture.
+            ...(item.ocrText ? [["Ctrl+T", "as text"], ["Ctrl+Q", "QR"]] : []),
+            ["Ctrl+M", "folder"],
+            ["Ctrl+⌫", "delete"],
+          ]
+        : [
+            ["↵", "copy"],
+            ["Ctrl+Q", "QR"],
+            ["Ctrl+M", "folder"],
+            ["Ctrl+⌫", "delete"],
+          ];
 
   return (
     <div className="flex shrink-0 items-center gap-3 border-t border-edge px-4 py-2 text-[11px] text-zinc-500">

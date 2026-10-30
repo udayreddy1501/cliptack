@@ -34,6 +34,12 @@ static CF_EXCLUDE_FROM_MONITORING: Lazy<u32> = Lazy::new(|| {
     unsafe { RegisterClipboardFormatW(PCWSTR(name.as_ptr())) }
 });
 
+/// The formatting browsers, Office and most editors put next to the plain text.
+static CF_HTML: Lazy<u32> = Lazy::new(|| {
+    let name: Vec<u16> = "HTML Format\0".encode_utf16().collect();
+    unsafe { RegisterClipboardFormatW(PCWSTR(name.as_ptr())) }
+});
+
 /// Closes the clipboard on every exit path, including early returns and panics.
 struct ClipboardGuard;
 
@@ -87,7 +93,7 @@ pub fn poll(state: &mut PollState) -> Snapshot {
 
     if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) }.is_ok() {
         if let Some(text) = read_text() {
-            return Snapshot::Text(text);
+            return Snapshot::Text { text, html: read_html() };
         }
     }
 
@@ -101,33 +107,36 @@ pub fn poll(state: &mut PollState) -> Snapshot {
     // Last in the chain, so an app that offers real text or image data is
     // always preferred over the file it happens to be backed by.
     if unsafe { IsClipboardFormatAvailable(CF_HDROP) }.is_ok() {
-        if let Some(path) = read_single_dropped_file() {
+        if let Some(paths) = read_dropped_files() {
             // Reading a picture off disk can be slow (a network share, a
             // sleeping drive). The clipboard is a shared lock, so let go of it
-            // first -- the path is all that was needed from it.
+            // first -- the paths are all that was needed from it.
             drop(_guard);
-            if let Some(png) = super::image_file_to_png(&path) {
-                return Snapshot::Image(png);
+            // One picture is kept as the picture, as it always has been: it
+            // previews, and pastes into anything that takes an image.
+            if let [path] = paths.as_slice() {
+                if let Some(png) = super::image_file_to_png(path) {
+                    return Snapshot::Image(png);
+                }
             }
+            if paths.len() <= super::types::MAX_FILES {
+                return Snapshot::Files(paths);
+            }
+            tracing::debug!(count = paths.len(), "too many files copied at once; not recorded");
         }
     }
 
     Snapshot::Unsupported
 }
 
-/// The one file on the clipboard, if there is exactly one. Several files are
-/// deliberately not recorded: a folder copy would otherwise become a pile of
-/// unrelated history entries.
-fn read_single_dropped_file() -> Option<PathBuf> {
+/// Every file and folder on the clipboard. Several make one entry, not one
+/// each: they were copied together and are pasted back together.
+fn read_dropped_files() -> Option<Vec<PathBuf>> {
     let handle = unsafe { GetClipboardData(CF_HDROP) }.ok()?;
-    let mut files = with_global(handle, |ptr, size| {
+    let files = with_global(handle, |ptr, size| {
         parse_dropfiles(unsafe { std::slice::from_raw_parts(ptr, size) })
     })?;
-    if files.len() == 1 {
-        files.pop()
-    } else {
-        None
-    }
+    (!files.is_empty()).then_some(files)
 }
 
 /// Reads the paths out of a DROPFILES block: a 20-byte header (offset of the
@@ -208,6 +217,118 @@ mod tests {
         assert_eq!(parse_dropfiles(&block).unwrap(), vec![PathBuf::from(r"C:\a\b.png")]);
     }
 
+    /// A CF_HTML block laid out the way Chrome and arboard write one, with the
+    /// offsets computed rather than typed.
+    fn cf_html(fragment: &str) -> Vec<u8> {
+        let head = |sh: usize, eh: usize, sf: usize, ef: usize| {
+            format!(
+                "Version:0.9\r\nStartHTML:{sh:010}\r\nEndHTML:{eh:010}\r\nStartFragment:{sf:010}\r\nEndFragment:{ef:010}\r\n"
+            )
+        };
+        let before = "<html><body>\r\n<!--StartFragment-->";
+        let after = "<!--EndFragment-->\r\n</body></html>";
+        let h = head(0, 0, 0, 0).len();
+        let sf = h + before.len();
+        let ef = sf + fragment.len();
+        let mut out = head(h, ef + after.len(), sf, ef);
+        out.push_str(before);
+        out.push_str(fragment);
+        out.push_str(after);
+        let mut bytes = out.into_bytes();
+        bytes.extend_from_slice(&[0, 0, 0]); // NUL plus GlobalSize padding
+        bytes
+    }
+
+    #[test]
+    fn html_fragment_is_cut_by_the_header_offsets() {
+        let frag = r#"<b>Bold</b> and <a href="https://x.dev">a link</a> — ü"#;
+        assert_eq!(html_fragment(&cf_html(frag)).as_deref(), Some(frag));
+    }
+
+    #[test]
+    fn html_fragment_falls_back_to_the_marker_comments() {
+        let mut block = cf_html("<i>hi</i>");
+        // Offsets pointing past the end, as a careless writer might leave them.
+        let bad = String::from_utf8(block.clone()).unwrap().replace("StartFragment:0", "StartFragment:9");
+        block = bad.into_bytes();
+        assert_eq!(html_fragment(&block).as_deref(), Some("<i>hi</i>"));
+    }
+
+    #[test]
+    fn html_fragment_rejects_malformed_blocks() {
+        assert!(html_fragment(&[]).is_none());
+        assert!(html_fragment(b"Version:0.9\r\n").is_none());
+        assert!(html_fragment(b"<html><body>no header, no markers</body></html>").is_none());
+        assert!(html_fragment(&cf_html("   ")).is_none());
+        // Truncated mid-document: offsets run off the end and the end marker is gone.
+        let full = cf_html("<b>cut</b>");
+        assert!(html_fragment(&full[..full.len() / 2 + 40]).is_none());
+    }
+
+    /// The real clipboard: what Cliptack writes on paste (arboard's CF_HTML) is
+    /// what it reads back on capture. Ignored because it borrows the system
+    /// clipboard; every write is marked excluded-from-monitoring so a running
+    /// Cliptack does not record it, and the previous text is put back.
+    #[test]
+    #[ignore]
+    fn html_round_trips_through_the_real_clipboard() {
+        use arboard::SetExtWindows;
+        let mut cb = arboard::Clipboard::new().unwrap();
+        let before = cb.get_text().ok();
+
+        let frag = r#"<b>Bold</b> and <a href="https://example.com">a link</a> — ü"#;
+        cb.set().exclude_from_monitoring().html(frag, Some("Bold and a link — ü")).unwrap();
+        let read = {
+            let _guard = open_clipboard().expect("clipboard");
+            (read_text(), read_html())
+        };
+
+        if let Some(text) = before {
+            cb.set().exclude_from_monitoring().text(text).unwrap();
+        }
+        assert_eq!(read.0.as_deref(), Some("Bold and a link — ü"));
+        assert_eq!(read.1.as_deref(), Some(frag));
+    }
+
+    /// The real clipboard: files put there the way `write_item_to_clipboard`
+    /// pastes them (arboard's file list) are read back by `poll` as one Files
+    /// snapshot. Ignored because it borrows the system clipboard. Not marked
+    /// excluded -- `poll` would rightly skip it -- so it uses `.txt` files, which
+    /// a Cliptack without file support ignores. The previous text is put back.
+    #[test]
+    #[ignore]
+    fn file_list_round_trips_through_the_real_clipboard() {
+        use arboard::SetExtWindows;
+        let dir = std::env::temp_dir().join(format!("cliptack-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("a.txt"), dir.join("b é.txt"));
+        std::fs::write(&a, "a").unwrap();
+        std::fs::write(&b, "b").unwrap();
+
+        let mut cb = arboard::Clipboard::new().unwrap();
+        let before = cb.get_text().ok();
+        let mut state = PollState::default();
+        let _ = poll(&mut state); // prime, as the watcher does at launch
+
+        // Text first, marked excluded: exactly what a bare `file_list` used to
+        // leave behind, so this also proves `put_files` clears it.
+        cb.set().exclude_from_monitoring().text("stale").unwrap();
+        super::super::put_files(&mut cb, &[a.clone(), b.clone()]).unwrap();
+        let read = match poll(&mut state) {
+            Snapshot::Files(paths) => Some(paths),
+            _ => None,
+        };
+        // What another app -- Explorer pasting, say -- sees: the files, no text.
+        let leftover_text = cb.get_text().ok();
+
+        if let Some(text) = before {
+            cb.set().exclude_from_monitoring().text(text).unwrap();
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(read, Some(vec![a, b]));
+        assert_eq!(leftover_text, None);
+    }
+
     #[test]
     fn truncated_or_empty_blocks_do_not_panic() {
         assert!(parse_dropfiles(&[]).is_none());
@@ -252,6 +373,61 @@ fn read_text() -> Option<String> {
             Some(s)
         }
     })
+}
+
+/// The HTML fragment, if the clipboard carries one within the size limit.
+fn read_html() -> Option<String> {
+    let format = *CF_HTML;
+    if format == 0 || unsafe { IsClipboardFormatAvailable(format) }.is_err() {
+        return None;
+    }
+    let handle = unsafe { GetClipboardData(format) }.ok()?;
+    with_global(handle, |ptr, size| {
+        if size > super::types::MAX_HTML_BYTES {
+            tracing::debug!(bytes = size, "clipboard HTML over limit; keeping the text only");
+            return None;
+        }
+        html_fragment(unsafe { std::slice::from_raw_parts(ptr, size) })
+    })
+}
+
+/// Cuts the fragment out of a CF_HTML block: an ASCII header of `Key:value`
+/// lines whose `StartFragment`/`EndFragment` are byte offsets into the whole
+/// buffer, then the document. Only the fragment is kept -- it is the part that
+/// was actually selected, and arboard wraps a fresh header and document around
+/// whatever it is given when the clip is pasted back.
+///
+/// Falls back to the `<!--StartFragment-->` comments for an app that writes
+/// the offsets wrong. `None` for anything malformed or empty.
+fn html_fragment(bytes: &[u8]) -> Option<String> {
+    // NUL-terminated, and GlobalSize rounds up.
+    let bytes = &bytes[..bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len())];
+
+    let header_end = bytes.iter().position(|&b| b == b'<').unwrap_or(bytes.len());
+    let header = std::str::from_utf8(&bytes[..header_end]).ok()?;
+    let offset = |key: &str| -> Option<usize> {
+        header
+            .lines()
+            .find_map(|l| l.trim().strip_prefix(key)?.strip_prefix(':'))?
+            .trim()
+            .parse()
+            .ok()
+    };
+
+    let by_offsets = match (offset("StartFragment"), offset("EndFragment")) {
+        (Some(s), Some(e)) if s <= e && e <= bytes.len() => Some(&bytes[s..e]),
+        _ => None,
+    };
+    let by_markers = || {
+        let find = |needle: &[u8]| bytes.windows(needle.len()).position(|w| w == needle);
+        let start = find(b"<!--StartFragment-->")? + b"<!--StartFragment-->".len();
+        let end = find(b"<!--EndFragment-->")?;
+        (start <= end).then(|| &bytes[start..end])
+    };
+
+    let fragment = String::from_utf8_lossy(by_offsets.or_else(by_markers)?);
+    let fragment = fragment.trim();
+    (!fragment.is_empty()).then(|| fragment.to_string())
 }
 
 /// CF_DIB is a BMP without its 14-byte file header. We prepend one so the

@@ -23,6 +23,8 @@ export interface HotkeyHandlers {
   onTransform: () => void;
   /** Ctrl+M: open the "move to folder" menu for the selection. */
   onMoveToFolder: () => void;
+  /** Ctrl+Q: show the selection as a QR code. */
+  onQr: () => void;
   onSettings: () => void;
   /** F1 or Ctrl+/: show the shortcut reference. */
   onHelp: () => void;
@@ -150,6 +152,12 @@ export function useHotkeys(handlers: HotkeyHandlers, enabled: boolean) {
         case "m":
           e.preventDefault();
           handlers.onMoveToFolder();
+          break;
+        case "q":
+          // Ctrl only: Cmd+Q is Quit on macOS and must stay the system's.
+          if (e.metaKey) break;
+          e.preventDefault();
+          handlers.onQr();
           break;
         case ",":
           e.preventDefault();

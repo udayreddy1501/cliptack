@@ -20,7 +20,8 @@ const ITEM_COLS: &str = "items.id AS id, items.kind AS kind,
                          items.source_app AS source_app, items.title AS title,
                          items.pinned AS pinned, items.created_at AS created_at,
                          items.updated_at AS updated_at, items.folder_id AS folder_id,
-                         items.use_count AS use_count, items.last_used_at AS last_used_at";
+                         items.use_count AS use_count, items.last_used_at AS last_used_at,
+                         (items.html IS NOT NULL) AS has_html, items.ocr_text AS ocr_text";
 
 /// Outcome of feeding clipboard content to the database, so the caller knows
 /// which event to emit without running a second query.
@@ -32,6 +33,10 @@ pub enum Upsert {
 /// Insert, or bump `updated_at` when the same hash is already stored and live.
 /// The bump path deliberately performs one UPDATE and nothing else -- repeated
 /// copies of the same thing must not grow the table.
+///
+/// The hash is of the plain text, so the same words copied from a browser and
+/// then from Notepad are one row. Its formatting is whatever the latest copy
+/// carried, as it would be on the system clipboard.
 pub async fn upsert_by_hash(pool: &SqlitePool, new: NewItem) -> Result<Upsert> {
     let now = now_millis();
 
@@ -42,8 +47,9 @@ pub async fn upsert_by_hash(pool: &SqlitePool, new: NewItem) -> Result<Upsert> {
                 .fetch_optional(pool)
                 .await?;
         if let Some((id,)) = existing {
-            sqlx::query("UPDATE items SET updated_at = ?1 WHERE id = ?2")
+            sqlx::query("UPDATE items SET updated_at = ?1, html = ?2 WHERE id = ?3")
                 .bind(now)
+                .bind(&new.html)
                 .bind(&id)
                 .execute(pool)
                 .await?;
@@ -68,6 +74,7 @@ pub async fn insert_note(pool: &SqlitePool, title: String, content: String) -> R
             source_app: None,
             title: Some(title),
             folder_id: None,
+            html: None,
         },
         now_millis(),
     )
@@ -80,8 +87,8 @@ pub async fn insert_item(pool: &SqlitePool, new: NewItem, now: i64) -> Result<It
     sqlx::query(
         "INSERT INTO items
            (id, kind, content_type, content, blob_path, hash, source_app, title,
-            pinned, created_at, updated_at, deleted_at, folder_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, ?9, NULL, ?10)",
+            pinned, created_at, updated_at, deleted_at, folder_id, html)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, ?9, NULL, ?10, ?11)",
     )
     .bind(&id)
     .bind(new.kind.as_str())
@@ -93,6 +100,7 @@ pub async fn insert_item(pool: &SqlitePool, new: NewItem, now: i64) -> Result<It
     .bind(&new.title)
     .bind(now)
     .bind(&new.folder_id)
+    .bind(&new.html)
     .execute(pool)
     .await?;
 
@@ -111,6 +119,8 @@ pub async fn insert_item(pool: &SqlitePool, new: NewItem, now: i64) -> Result<It
         folder_id: new.folder_id,
         use_count: 0,
         last_used_at: None,
+        has_html: new.html.is_some(),
+        ocr_text: None,
     })
 }
 
@@ -280,6 +290,40 @@ pub async fn get(pool: &SqlitePool, id: &str) -> Result<Option<Item>> {
     let sql = format!("SELECT {ITEM_COLS} FROM items WHERE items.id = ?1 AND items.deleted_at IS NULL");
     let row = sqlx::query(&sql).bind(id).fetch_optional(pool).await?;
     row.as_ref().map(Item::from_row).transpose().map_err(Into::into)
+}
+
+/// The next image the OCR worker has not read, newest first -- what you just
+/// copied matters more than a backlog from before the feature existed.
+pub async fn next_image_without_text(pool: &SqlitePool) -> Result<Option<(String, String)>> {
+    Ok(sqlx::query_as(
+        "SELECT id, blob_path FROM items
+          WHERE blob_path IS NOT NULL AND ocr_text IS NULL AND deleted_at IS NULL
+          ORDER BY created_at DESC LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await?)
+}
+
+/// Records what the OCR worker read. Leaves `updated_at` alone: reading an
+/// image is not the user touching it, and must not reorder the list.
+pub async fn set_image_text(pool: &SqlitePool, id: &str, text: &str) -> Result<()> {
+    sqlx::query("UPDATE items SET ocr_text = ?1 WHERE id = ?2")
+        .bind(text)
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// The formatting a clip was copied with, read only on the way to the
+/// clipboard. `None` for a plain copy, a note, or an item that is gone.
+pub async fn get_html(pool: &SqlitePool, id: &str) -> Result<Option<String>> {
+    let row: Option<(Option<String>,)> =
+        sqlx::query_as("SELECT html FROM items WHERE id = ?1 AND deleted_at IS NULL")
+            .bind(id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(row.and_then(|(html,)| html))
 }
 
 pub async fn soft_delete(pool: &SqlitePool, id: &str) -> Result<()> {

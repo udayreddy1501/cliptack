@@ -10,6 +10,7 @@ import { ResultList } from "./components/ResultList";
 import { SearchBar } from "./components/SearchBar";
 import { Settings } from "./components/Settings";
 import { TransformMenu } from "./components/TransformMenu";
+import { QrView } from "./components/QrView";
 import { UndoBar } from "./components/UndoBar";
 import { useHotkeys } from "./lib/hotkeys";
 import { useTheme } from "./lib/theme";
@@ -86,6 +87,7 @@ export default function App() {
 
       <TransformMenu />
       <FolderMenu />
+      <QrView />
       <ResizeGrips start={(dir) => void startResize(dir)} />
 
       {/* Above the error banner: the undo offer is time-limited and the error
@@ -158,6 +160,7 @@ function useBackendEvents() {
   const setView = useCliptack((s) => s.setView);
   const clearRevealed = useCliptack((s) => s.clearRevealed);
   const dismissUndo = useCliptack((s) => s.dismissUndo);
+  const closeQr = useCliptack((s) => s.closeQr);
 
   useEffect(() => {
     void bootstrap();
@@ -178,13 +181,16 @@ function useBackendEvents() {
         // a session the user has already walked away from.
         clearRevealed();
         dismissUndo();
+        // Nor a QR code left up from last time: a code on screen is readable by
+        // any camera in the room.
+        closeQr();
         void refresh();
       }),
     );
     track(onOpenSettings(() => setView("settings")));
 
     return () => unlisteners.forEach((fn) => fn());
-  }, [refresh, bootstrap, setView, clearRevealed, dismissUndo]);
+  }, [refresh, bootstrap, setView, clearRevealed, dismissUndo, closeQr]);
 }
 
 function usePanelHotkeys() {
@@ -206,6 +212,8 @@ function usePanelHotkeys() {
   const transformsOpen = useCliptack((s) => s.transforms !== null);
   const openFolderMenu = useCliptack((s) => s.openFolderMenu);
   const folderMenuOpen = useCliptack((s) => s.folderMenuOpen);
+  const openQr = useCliptack((s) => s.openQr);
+  const qrOpen = useCliptack((s) => s.qr !== null);
   const popOutSelected = useCliptack((s) => s.popOutSelected);
   const newStickyNote = useCliptack((s) => s.newStickyNote);
 
@@ -257,6 +265,7 @@ function usePanelHotkeys() {
       onNewCredential: () => openCredential(null),
       onTransform: () => void openTransforms(),
       onMoveToFolder: openFolderMenu,
+      onQr: () => void openQr(),
       onSettings: () => setView("settings"),
       onHelp: () => setView("help"),
       onPin: () => void pinSelected(),
@@ -288,11 +297,12 @@ function usePanelHotkeys() {
       onFolderDigit,
       openTransforms,
       openFolderMenu,
+      openQr,
     ],
   );
 
   // The note editor and settings own their own Escape and Ctrl+S handling, so
   // the global list bindings stand down while either is open. So does the
   // transform menu, which would otherwise have Up/Down move the list behind it.
-  useHotkeys(handlers, view === "list" && !transformsOpen && !folderMenuOpen);
+  useHotkeys(handlers, view === "list" && !transformsOpen && !folderMenuOpen && !qrOpen);
 }

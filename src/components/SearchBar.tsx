@@ -63,7 +63,7 @@ function QueryHint({ query }: { query: string }) {
         <Op>app:</Op>Code
       </span>
       <span>
-        <Op>type:</Op>code|link|text|image|cred
+        <Op>type:</Op>code|link|text|image|file|cred
       </span>
       <span>
         <Op>folder:</Op>work

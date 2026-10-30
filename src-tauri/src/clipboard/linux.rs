@@ -42,7 +42,10 @@ pub fn poll(state: &mut PollState) -> Snapshot {
                 state.primed = true;
                 return Snapshot::Unchanged;
             }
-            return Snapshot::Text(text);
+            // Read only once the text has changed, so an idle tick still costs
+            // one selection read rather than two.
+            let html = cb.get().html().ok().and_then(|h| super::html_payload(&h));
+            return Snapshot::Text { text, html };
         }
     }
 
