@@ -8,7 +8,12 @@
 //! built on demand freezes the panel for that long. Instead `SPARES` hidden
 //! windows with the frontend already loaded are kept ready -- built at launch
 //! and whenever the panel is hidden, never while it is up -- and `Ctrl+O` only
-//! has to hand one an item and show it (~15 ms).
+//! has to hand one an item (~15 ms).
+//!
+//! No card is shown until its page says it has drawn its item (`ready`). A
+//! window shown sooner shows the webview's empty page: white until the
+//! stylesheet loads, which for a card reopened at launch was a white box on
+//! screen for as long as the frontend took to load.
 //!
 //! Every window shares one renderer process (`BROWSER_ARGS`), so a spare costs
 //! ~14 MB rather than a renderer of its own.
@@ -90,10 +95,25 @@ const WARM_UP_DELAY: Duration = Duration::from_secs(3);
 /// main thread in between instead of after all of them.
 const RESTORE_GAP: Duration = Duration::from_millis(150);
 
+/// Longest a card stays hidden waiting for its page to say it has drawn its
+/// item. Past this it is shown anyway: a card that came up late is better
+/// than one that never came up. Generous on purpose: a card reopened at launch
+/// took 1.3 s on a fast machine, and a slow one at login takes longer -- a
+/// timeout it can beat brings the white box back.
+const READY_TIMEOUT: Duration = Duration::from_secs(10);
+
 #[derive(Debug, Clone)]
 struct Card {
     label: String,
     geo: StickyGeometry,
+}
+
+/// A card that is built or handed out but not yet on screen.
+#[derive(Debug, Clone, Copy)]
+struct Waiting {
+    geo: StickyGeometry,
+    focus: bool,
+    since: std::time::Instant,
 }
 
 #[derive(Debug, Default)]
@@ -105,6 +125,10 @@ struct Registry {
     /// Hidden windows with the frontend loaded and no item yet.
     spares: Vec<String>,
     spare_building: bool,
+    /// Label -> a card whose page has not yet drawn its item. Showing a window
+    /// before then shows the webview's empty white page -- which, for a card
+    /// reopened at launch, stayed up until the frontend had loaded.
+    waiting: HashMap<String, Waiting>,
     /// Hide-all is in effect.
     hidden: bool,
     next_label: u64,
@@ -157,6 +181,7 @@ impl Registry {
     /// Forgets whatever `label` was: a card (returning its item id) or a spare.
     fn release_label(&mut self, label: &str) -> Option<String> {
         self.spares.retain(|s| s != label);
+        self.waiting.remove(label);
         let id = self.cards.iter().find(|(_, c)| c.label == label).map(|(id, _)| id.clone())?;
         self.cards.remove(&id);
         Some(id)
@@ -230,13 +255,18 @@ pub fn open_window(
         return Ok(Opened::Existing);
     };
 
-    let shown = if from_spare {
-        attach(app, &label, item_id, title, geo)
+    // Recorded before the page is told its item, so its answer cannot arrive
+    // first and find nothing waiting.
+    reg().waiting.insert(label.clone(), Waiting { geo, focus, since: started });
+    let built = if from_spare {
+        attach(app, &label, item_id, title)
     } else {
-        build(app, &label, Some(item_id), title).map(|win| present(app, &win, geo))
+        build(app, &label, Some(item_id), title).map(|_| ())
     };
-    if let Err(e) = shown {
-        reg().cards.remove(item_id);
+    if let Err(e) = built {
+        let mut r = reg();
+        r.cards.remove(item_id);
+        r.waiting.remove(&label);
         return Err(e);
     }
 
@@ -249,15 +279,40 @@ pub fn open_window(
         return Ok(Opened::Existing);
     }
 
-    if focus {
-        if let Some(win) = app.get_webview_window(&label) {
-            let _ = win.set_focus();
-        }
-    }
-    // ~15 ms from a spare, ~300-600 ms built on demand: the number to check
-    // when a pop-out feels slow (CLIPTACK_LOG=cliptack_lib=debug).
-    tracing::debug!(from_spare, ms = started.elapsed().as_millis() as u64, "sticky opened");
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(READY_TIMEOUT).await;
+        reveal(&app, &label, true);
+    });
     Ok(Opened::New(geo))
+}
+
+/// The card's page has drawn its item: put the window on screen. Anything but
+/// a card waiting to be shown -- a card switched to a new item, a spare -- is
+/// already where it should be.
+pub fn ready(app: &AppHandle, label: &str) {
+    reveal(app, label, false);
+}
+
+fn reveal(app: &AppHandle, label: &str, timed_out: bool) {
+    let (waiting, hidden) = {
+        let mut r = reg();
+        (r.waiting.remove(label), r.hidden)
+    };
+    let Some(waiting) = waiting else { return };
+    let Some(win) = app.get_webview_window(label) else { return };
+    if timed_out {
+        tracing::warn!(label, "sticky never said it was drawn; showing it anyway");
+    }
+    // Hide-all came in while it loaded: placed, and left for show-all.
+    present(app, &win, waiting.geo, !hidden);
+    if waiting.focus && !hidden {
+        let _ = win.set_focus();
+    }
+    // Most of this is the page fetching and drawing its item: ~100 ms from a
+    // spare, more for one built on demand. The number to check when a pop-out
+    // feels slow (CLIPTACK_LOG=cliptack_lib=debug).
+    tracing::debug!(ms = waiting.since.elapsed().as_millis() as u64, "sticky shown");
 }
 
 /// Builds a sticky window, hidden and unfocused. `item_id` is `None` for the
@@ -285,14 +340,16 @@ fn build(app: &AppHandle, label: &str, item_id: Option<&str>, title: &str) -> Re
         .map_err(|e| format!("could not open sticky: {e}"))
 }
 
-/// Places a hidden sticky and shows it. Capture exclusion goes on before the
-/// first show, so no frame of the content reaches a screen share.
-fn present(app: &AppHandle, win: &WebviewWindow, geo: StickyGeometry) {
+/// Places a hidden sticky and, with `show`, shows it. Capture exclusion goes
+/// on before the first show, so no frame of the content reaches a screen share.
+fn present(app: &AppHandle, win: &WebviewWindow, geo: StickyGeometry, show: bool) {
     let _ = win.set_size(PhysicalSize::new(geo.width, geo.height));
     let _ = win.set_position(PhysicalPosition::new(geo.x, geo.y));
     capture::apply(win, capture_exclusion(app));
-    let _ = win.show();
-    raise(win);
+    if show {
+        let _ = win.show();
+        raise(win);
+    }
 }
 
 /// Puts a card at the top of the always-on-top band without activating it.
@@ -321,14 +378,13 @@ fn raise(_win: &WebviewWindow) {}
 
 /// Hands the spare its item. If the spare has gone (it should not have), the
 /// card is built the slow way under the label it was promised.
-fn attach(app: &AppHandle, label: &str, item_id: &str, title: &str, geo: StickyGeometry) -> Result<(), String> {
+fn attach(app: &AppHandle, label: &str, item_id: &str, title: &str) -> Result<(), String> {
     let win = match app.get_webview_window(label) {
         Some(win) => win,
         None => build(app, label, Some(item_id), title)?,
     };
     let _ = win.set_title(title);
     assign(app, label, item_id);
-    present(app, &win, geo);
     Ok(())
 }
 
@@ -473,7 +529,12 @@ fn set_hidden(app: &AppHandle, hide: bool) -> bool {
             return hide;
         }
         r.hidden = hide;
-        r.cards.values().map(|c| c.label.clone()).collect()
+        // A card still waiting to be drawn is shown by `reveal`, not here.
+        r.cards
+            .values()
+            .filter(|c| hide || !r.waiting.contains_key(&c.label))
+            .map(|c| c.label.clone())
+            .collect()
     };
     for label in labels {
         if let Some(win) = app.get_webview_window(&label) {
@@ -804,6 +865,17 @@ mod tests {
         r.spares.push(spare.clone());
         assert_eq!(r.release_label(&spare), None);
         assert!(r.spares.is_empty());
+    }
+
+    /// A card closed before its page was drawn must not be shown by a later
+    /// `ready` or by the timeout.
+    #[test]
+    fn releasing_a_label_forgets_that_it_was_waiting_to_be_shown() {
+        let mut r = Registry::default();
+        let Reservation::New { label, geo, .. } = reserve(&mut r, "a").unwrap() else { panic!() };
+        r.waiting.insert(label.clone(), Waiting { geo, focus: false, since: std::time::Instant::now() });
+        r.release_label(&label);
+        assert!(r.waiting.is_empty());
     }
 
     /// The panel gets its flags from tauri.conf.json, the cards from

@@ -1,6 +1,6 @@
 use crate::settings;
 use crate::state::AppState;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewWindow};
@@ -89,11 +89,38 @@ pub fn drag_in_progress() -> bool {
     }
 }
 
-/// Global-shortcut handler. Visible -> hide; hidden -> re-center and show.
+/// Set once the panel's page has rendered. Shown before that, the panel is the
+/// webview's empty page -- a white box -- which a shortcut pressed straight
+/// after login, while the machine is still busy, could otherwise bring up.
+static PANEL_READY: AtomicBool = AtomicBool::new(false);
+
+/// The panel was asked for before it was ready; `panel_ready` shows it.
+static SHOW_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Longest a request to show the panel waits for its page. Past this it is
+/// shown anyway, so a frontend that never reports in cannot lock the user out.
+const READY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The panel's page has rendered: from now on it is shown on request, and a
+/// request that came in early is honoured now.
+pub fn panel_ready(app: &AppHandle) {
+    PANEL_READY.store(true, Ordering::SeqCst);
+    if SHOW_PENDING.swap(false, Ordering::SeqCst) {
+        if let Some(win) = panel(app) {
+            show(&win);
+        }
+    }
+}
+
+/// Global-shortcut handler. Visible -> hide; hidden -> re-center and show. A
+/// second press while the first still waits for the page cancels it, as it
+/// would have hidden the panel.
 pub fn toggle(app: &AppHandle) {
     let Some(win) = panel(app) else { return };
     if win.is_visible().unwrap_or(false) {
         hide(&win);
+    } else if !PANEL_READY.load(Ordering::SeqCst) && SHOW_PENDING.load(Ordering::SeqCst) {
+        SHOW_PENDING.store(false, Ordering::SeqCst);
     } else {
         show(&win);
     }
@@ -103,6 +130,21 @@ pub fn toggle(app: &AppHandle) {
 /// on whichever monitor holds the cursor, so on a multi-monitor desk the panel
 /// opens where you are looking rather than on the primary display.
 pub fn show(win: &WebviewWindow) {
+    if !PANEL_READY.load(Ordering::SeqCst) {
+        if !SHOW_PENDING.swap(true, Ordering::SeqCst) {
+            let app = win.app_handle().clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(READY_TIMEOUT).await;
+                if !PANEL_READY.load(Ordering::SeqCst) {
+                    tracing::warn!("panel never said it was rendered; showing it anyway");
+                    panel_ready(&app);
+                }
+            });
+        }
+        return;
+    }
+
+
     // Before anything shows: the window we may need to paste back into is the
     // foreground one right now, and stops being so the moment the panel appears.
     crate::paste::remember_foreground();

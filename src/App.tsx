@@ -20,6 +20,7 @@ import {
   onItemUpdated,
   onOpenSettings,
   onPanelOpened,
+  panelReady,
   startMove,
   startResize,
 } from "./lib/ipc";
@@ -36,6 +37,12 @@ export default function App() {
   const accent = useCliptack((s) => s.settings?.accent);
   useTheme(theme, accent);
   usePanelHotkeys();
+
+  // Rust does not show the panel before this, so a shortcut pressed while the
+  // page is still loading cannot bring up an empty white window.
+  useEffect(() => {
+    void panelReady().catch(() => undefined);
+  }, []);
 
   return (
     <div className="relative flex h-screen w-screen flex-col overflow-hidden rounded-xl border border-edge bg-panel font-ui text-zinc-200 antialiased">

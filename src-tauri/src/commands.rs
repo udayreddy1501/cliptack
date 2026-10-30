@@ -554,6 +554,12 @@ pub fn set_capture_exclusion(app: AppHandle, enabled: bool) -> CmdResult<Capture
     Ok(capture::apply(&win, enabled))
 }
 
+/// The panel's page has rendered; until then it is not shown.
+#[tauri::command]
+pub fn panel_ready(app: AppHandle) {
+    window::panel_ready(&app);
+}
+
 #[tauri::command]
 pub fn hide_panel(app: AppHandle) -> CmdResult<()> {
     if let Some(win) = window::panel(&app) {
@@ -613,6 +619,12 @@ pub async fn new_sticky_note(app: AppHandle, state: State<'_, AppState>) -> CmdR
 #[tauri::command]
 pub fn sticky_assignment(window: tauri::WebviewWindow) -> Option<String> {
     sticky::assignment(window.label())
+}
+
+/// The calling sticky has drawn its item, so its window can be shown.
+#[tauri::command]
+pub fn sticky_ready(app: AppHandle, window: tauri::WebviewWindow) {
+    sticky::ready(&app, window.label());
 }
 
 /// Makes an editable note from a clip on screen and switches the card over to

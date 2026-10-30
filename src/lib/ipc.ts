@@ -138,6 +138,11 @@ export async function hidePanel(): Promise<void> {
   return invoke<void>("hide_panel");
 }
 
+/** Tells Rust the panel has rendered; it is not shown before this. */
+export async function panelReady(): Promise<void> {
+  return invoke<void>("panel_ready");
+}
+
 /**
  * Image bytes for a thumbnail. Returned as a byte array and wrapped in an
  * object URL by the caller, which avoids granting the webview filesystem
@@ -297,6 +302,11 @@ export async function stickyEditAsNote(id: string): Promise<Item> {
 /** The item this sticky window shows, or null for a spare not yet handed one. */
 export async function stickyAssignment(): Promise<string | null> {
   return invoke<string | null>("sticky_assignment");
+}
+
+/** Tells Rust this sticky has drawn its item; its window is not shown before this. */
+export async function stickyReady(): Promise<void> {
+  return invoke<void>("sticky_ready");
 }
 
 /**

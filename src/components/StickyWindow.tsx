@@ -19,6 +19,7 @@ import {
   startStickyResize,
   stickyAssignment,
   stickyEditAsNote,
+  stickyReady,
 } from "../lib/ipc";
 import { STICKY_PAPERS, paperFor, paperStyle, useTheme } from "../lib/theme";
 import type { Item, Settings } from "../lib/types";
@@ -91,6 +92,16 @@ export function StickyWindow({ id }: { id: string }) {
   const saveTimer = useRef<ReturnType<typeof setTimeout>>();
 
   useTheme(settings?.theme, settings?.accent);
+
+  // Rust keeps the window hidden until the item is in the page, so a card
+  // never comes up as an empty white box. Once per mount: a card switched to
+  // a new item is already on screen, and Rust ignores the repeat.
+  const reported = useRef(false);
+  useEffect(() => {
+    if (reported.current || !(item || missing || error)) return;
+    reported.current = true;
+    void stickyReady().catch(() => undefined);
+  }, [item, missing, error]);
 
   /**
    * Leaves the draft alone while it holds unsaved typing: the reload is
