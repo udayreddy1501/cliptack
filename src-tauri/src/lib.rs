@@ -12,6 +12,7 @@ mod paste;
 mod qr;
 mod query;
 mod secret;
+mod sensitive;
 mod settings;
 mod shortcuts;
 mod startup;
@@ -146,7 +147,7 @@ pub fn run() {
             // image it records.
             app.manage(ocr::spawn(handle.clone(), db.clone()));
             clipboard::spawn(handle.clone(), db.clone(), self_copy, capture_gate);
-            db::retention::spawn(db);
+            db::retention::spawn(db, handle.clone());
 
             // No Dock icon on macOS; skipTaskbar covers Windows and Linux.
             #[cfg(target_os = "macos")]
