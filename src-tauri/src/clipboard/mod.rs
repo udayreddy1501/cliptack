@@ -383,6 +383,13 @@ impl Captured {
 }
 
 async fn ingest(app: &AppHandle, db: &Db, captured: Captured) -> anyhow::Result<()> {
+    // Scanned before the text moves into the row. Images and file lists are
+    // never scanned: their text is OCR output or paths, read later or not
+    // secret.
+    let sensitive = match &captured {
+        Captured::Text { text, .. } => crate::sensitive::scan(text),
+        _ => None,
+    };
     let new = match captured {
         Captured::Text {
             text,
@@ -440,7 +447,19 @@ async fn ingest(app: &AppHandle, db: &Db, captured: Captured) -> anyhow::Result<
         },
     };
 
-    match queries::upsert_by_hash(&db.pool, new).await? {
+    let outcome = queries::upsert_by_hash(&db.pool, new).await?;
+    if let Some(kind) = sensitive {
+        let id = match &outcome {
+            Upsert::Inserted(item) => item.id.as_str(),
+            Upsert::Bumped(id) => id.as_str(),
+        };
+        let expires = crate::db::model::now_millis() + crate::sensitive::TTL_MS;
+        queries::mark_sensitive(&db.pool, id, kind.as_str(), expires).await?;
+        // The kind only; the value itself never goes to the log.
+        tracing::info!(kind = kind.as_str(), "sensitive clip captured; expiry armed");
+    }
+
+    match outcome {
         Upsert::Inserted(item) => {
             let is_image = item.blob_path.is_some();
             app.emit("item-added", item)?;

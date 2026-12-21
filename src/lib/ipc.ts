@@ -396,6 +396,11 @@ export function onItemBumped(fn: (id: string) => void): Promise<UnlistenFn> {
   return listen<string>("item-bumped", (e) => fn(e.payload));
 }
 
+/** Sensitive clips deleted by the expiry pass; the payload is how many. */
+export function onItemsExpired(fn: (count: number) => void): Promise<UnlistenFn> {
+  return listen<number>("items-expired", (e) => fn(e.payload));
+}
+
 export function onPanelOpened(fn: () => void): Promise<UnlistenFn> {
   return listen("panel-opened", () => fn());
 }
