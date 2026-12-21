@@ -18,6 +18,7 @@ import {
   hidePanel,
   onItemAdded,
   onItemBumped,
+  onItemsExpired,
   onItemUpdated,
   onOpenSettings,
   onPanelOpened,
@@ -172,6 +173,7 @@ function useBackendEvents() {
 
     track(onItemAdded(() => void refresh()));
     track(onItemBumped(() => void refresh()));
+    track(onItemsExpired(() => void refresh()));
     // A sticky saved a note; the title or preview here may now be stale.
     track(onItemUpdated(() => void refresh()));
     track(
