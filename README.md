@@ -38,6 +38,13 @@ protected your PC": choose **More info → Run anyway**.
 - **Search like a developer.** `app:Code type:code is:pinned "exact phrase"`.
 - **Quiet.** 0.02% CPU and about 31 MB of memory when idle, measured.
 - **Password-manager copies are never recorded.**
+- **Secrets you copy expire.** API keys and tokens (AWS, GitHub, Slack, Stripe,
+  Google, OpenAI), JWTs, private keys, card numbers (Luhn-checked), IBANs
+  (mod-97-checked), UK National Insurance numbers and long random tokens are
+  recognised as they are copied and deleted two minutes later -- from the
+  history, the search index and, with SQLite `secure_delete`, the file itself.
+  Copy it again to restart the clock; pin it (`Ctrl+P`) to keep it. See
+  `src-tauri/src/sensitive.rs`.
 
 None of this is taken on trust: [about 30 behaviours were checked by running the
 app](#what-was-verified-on-windows-11), on top of 147 automated tests.
