@@ -22,6 +22,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("0007_sticky_color", include_str!("../../migrations/0007_sticky_color.sql")),
     ("0008_rich_text", include_str!("../../migrations/0008_rich_text.sql")),
     ("0009_image_text", include_str!("../../migrations/0009_image_text.sql")),
+    ("0010_sensitive", include_str!("../../migrations/0010_sensitive.sql")),
 ];
 
 /// Shared handle stored in Tauri state. Holds the one pool the whole process
@@ -60,7 +61,12 @@ pub(crate) async fn open(app_data_dir: &Path, file: &str) -> Result<Db> {
         .journal_mode(SqliteJournalMode::Wal)
         .synchronous(SqliteSynchronous::Normal)
         .foreign_keys(true)
-        .busy_timeout(std::time::Duration::from_secs(5));
+        .busy_timeout(std::time::Duration::from_secs(5))
+        // Deleted content is overwritten with zeros instead of lingering in
+        // free pages, where any tool that reads the raw file could recover it.
+        // Matters most for `retention::expire_sensitive`: a key deleted on
+        // schedule should actually be gone from disk.
+        .pragma("secure_delete", "ON");
 
     // Migrate on a connection of its own, and only then open the pool. A pool
     // connection that is already open while a migration changes the schema can
@@ -186,6 +192,7 @@ mod tests {
                 "0007_sticky_color",
                 "0008_rich_text",
                 "0009_image_text",
+                "0010_sensitive",
             ]
         );
     }
@@ -1029,5 +1036,97 @@ mod tests {
             .expect("get")
             .expect("clear history took a clip that is on screen");
         assert!(!kept.pinned, "the sticky pinned its item");
+    }
+
+    // --- Sensitive-clip guard ----------------------------------------------
+
+    async fn sensitive_clip(db: &Db, title: &str, now: i64) -> model::Item {
+        let item = queries::insert_item(&db.pool, clip(title, "AKIAIOSFODNN7EXAMPLE"), now)
+            .await
+            .expect("insert");
+        queries::mark_sensitive(&db.pool, &item.id, "aws_access_key", now + 1_000)
+            .await
+            .expect("mark");
+        item
+    }
+
+    /// The whole life of a sensitive clip: armed on capture, still there inside
+    /// its window, gone -- from the table *and* the search index -- after it.
+    #[tokio::test]
+    async fn sensitive_clip_is_deleted_when_its_window_passes() {
+        let (db, _dir) = fresh_db().await;
+        let key = sensitive_clip(&db, "key", 1).await;
+        queries::insert_item(&db.pool, clip("ordinary", "lunch at 1"), 2).await.expect("clip");
+
+        assert_eq!(
+            queries::sensitivity(&db.pool, &key.id).await.expect("read"),
+            Some((Some("aws_access_key".to_string()), Some(1_001)))
+        );
+        assert_eq!(queries::expire_sensitive(&db.pool, 1_000).await.expect("early"), 0);
+        assert_eq!(search_titles(&db, "AKIAIOSFODNN7EXAMPLE", &Default::default()).await, ["key"]);
+
+        assert_eq!(queries::expire_sensitive(&db.pool, 1_001).await.expect("due"), 1);
+        assert!(queries::get(&db.pool, &key.id).await.expect("get").is_none());
+        assert!(search_titles(&db, "AKIAIOSFODNN7EXAMPLE", &Default::default()).await.is_empty());
+        // Ordinary clips are never touched by the expiry pass.
+        assert_eq!(search_titles(&db, "", &Default::default()).await, ["ordinary"]);
+    }
+
+    /// Pinning is the user saying "keep this": it disarms the expiry, and
+    /// unpinning re-arms it with a fresh window instead of deleting at once.
+    #[tokio::test]
+    async fn pinning_a_sensitive_clip_keeps_it_and_unpinning_rearms_it() {
+        let (db, _dir) = fresh_db().await;
+        let key = sensitive_clip(&db, "key", 1).await;
+
+        queries::set_pinned(&db.pool, &key.id, true).await.expect("pin");
+        let (_, expires) = queries::sensitivity(&db.pool, &key.id).await.unwrap().unwrap();
+        assert_eq!(expires, None);
+        assert_eq!(queries::expire_sensitive(&db.pool, i64::MAX).await.expect("pass"), 0);
+
+        queries::set_pinned(&db.pool, &key.id, false).await.expect("unpin");
+        let (_, expires) = queries::sensitivity(&db.pool, &key.id).await.unwrap().unwrap();
+        let expires = expires.expect("re-armed");
+        assert!(expires > model::now_millis(), "window starts again from the unpin");
+
+        // Marking an already-pinned row (a re-copy of a kept key) stays unarmed.
+        queries::set_pinned(&db.pool, &key.id, true).await.expect("pin again");
+        queries::mark_sensitive(&db.pool, &key.id, "aws_access_key", 5).await.expect("mark");
+        let (_, expires) = queries::sensitivity(&db.pool, &key.id).await.unwrap().unwrap();
+        assert_eq!(expires, None);
+    }
+
+    /// Pinning an ordinary clip must not give it an expiry.
+    #[tokio::test]
+    async fn pinning_an_ordinary_clip_never_arms_an_expiry() {
+        let (db, _dir) = fresh_db().await;
+        let item = queries::insert_item(&db.pool, clip("plain", "hello"), 1).await.expect("insert");
+        queries::set_pinned(&db.pool, &item.id, true).await.expect("pin");
+        queries::set_pinned(&db.pool, &item.id, false).await.expect("unpin");
+        assert_eq!(
+            queries::sensitivity(&db.pool, &item.id).await.unwrap(),
+            Some((None, None))
+        );
+    }
+
+    /// A clip open as a sticky stays until the card is closed.
+    #[tokio::test]
+    async fn a_sensitive_clip_on_screen_as_a_sticky_is_spared() {
+        let (db, _dir) = fresh_db().await;
+        let key = sensitive_clip(&db, "key", 1).await;
+        let geo = model::StickyGeometry { x: 0, y: 0, width: 300, height: 200 };
+        queries::upsert_sticky(&db.pool, &key.id, geo).await.expect("sticky");
+        assert_eq!(queries::expire_sensitive(&db.pool, i64::MAX).await.expect("pass"), 0);
+
+        queries::delete_sticky(&db.pool, &key.id).await.expect("close card");
+        assert_eq!(queries::expire_sensitive(&db.pool, i64::MAX).await.expect("pass"), 1);
+    }
+
+    /// The deleted secret is overwritten on disk, not left in a free page.
+    #[tokio::test]
+    async fn secure_delete_is_on() {
+        let (db, _dir) = fresh_db().await;
+        let (on,): (i64,) = sqlx::query_as("PRAGMA secure_delete").fetch_one(&db.pool).await.unwrap();
+        assert_eq!(on, 1);
     }
 }

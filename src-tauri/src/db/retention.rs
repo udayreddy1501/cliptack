@@ -13,7 +13,29 @@ const GRACE_MS: i64 = 24 * 60 * 60 * 1000;
 const INTERVAL: Duration = Duration::from_secs(5 * 60);
 const FIRST_RUN_DELAY: Duration = Duration::from_secs(30);
 
-pub fn spawn(db: Db) {
+/// How often the sensitive-clip expiry runs. Separate from the five-minute
+/// retention pass because a two-minute window checked every five minutes would
+/// keep a secret for up to seven. With a partial index this is one index probe
+/// on an idle machine.
+const EXPIRE_INTERVAL: Duration = Duration::from_secs(30);
+
+pub fn spawn(db: Db, app: tauri::AppHandle) {
+    let expiry_db = db.clone();
+    tauri::async_runtime::spawn(async move {
+        let mut ticker = tokio::time::interval(EXPIRE_INTERVAL);
+        loop {
+            ticker.tick().await;
+            match super::queries::expire_sensitive(&expiry_db.pool, super::model::now_millis()).await {
+                Ok(0) => {}
+                Ok(n) => {
+                    tracing::info!(count = n, "expired sensitive clips deleted");
+                    // The panel listens for this to drop the rows it shows.
+                    let _ = tauri::Emitter::emit(&app, "items-expired", n);
+                }
+                Err(e) => tracing::warn!(error = %e, "sensitive expiry pass failed"),
+            }
+        }
+    });
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(FIRST_RUN_DELAY).await;
         let mut ticker = tokio::time::interval(INTERVAL);

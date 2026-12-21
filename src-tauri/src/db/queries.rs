@@ -466,14 +466,78 @@ pub async fn bump_usage(pool: &SqlitePool, id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Pinning a sensitive clip disarms its expiry -- keeping a secret is allowed,
+/// it just has to be deliberate. Unpinning one re-arms it with a fresh window
+/// rather than deleting it the moment the pin comes off.
 pub async fn set_pinned(pool: &SqlitePool, id: &str, pinned: bool) -> Result<()> {
-    sqlx::query("UPDATE items SET pinned = ?1, updated_at = ?2 WHERE id = ?3")
-        .bind(if pinned { 1 } else { 0 })
-        .bind(now_millis())
-        .bind(id)
-        .execute(pool)
-        .await?;
+    let now = now_millis();
+    sqlx::query(
+        "UPDATE items SET pinned = ?1, updated_at = ?2,
+           expires_at = CASE
+             WHEN sensitive_kind IS NULL THEN expires_at
+             WHEN ?1 = 1 THEN NULL
+             ELSE ?2 + ?4
+           END
+         WHERE id = ?3",
+    )
+    .bind(if pinned { 1 } else { 0 })
+    .bind(now)
+    .bind(id)
+    .bind(crate::sensitive::TTL_MS)
+    .execute(pool)
+    .await?;
     Ok(())
+}
+
+/// Marks a just-captured clip as sensitive and arms its expiry. Called for both
+/// a fresh insert and a re-copy: copying the same key again restarts the
+/// window, as a user who copies it again evidently still needs it. A pinned row
+/// is left unarmed.
+pub async fn mark_sensitive(
+    pool: &SqlitePool,
+    id: &str,
+    kind: &str,
+    expires_at: i64,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE items SET sensitive_kind = ?1,
+           expires_at = CASE WHEN pinned = 1 THEN NULL ELSE ?2 END
+         WHERE id = ?3",
+    )
+    .bind(kind)
+    .bind(expires_at)
+    .bind(id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Hard-deletes every sensitive clip whose window has passed. Not a soft
+/// delete: the 24-hour undo grace that ordinary clips get is exactly the
+/// exposure this feature exists to remove. Pinned rows have no `expires_at`,
+/// and a clip open as a sticky is spared so a card on screen is never emptied.
+/// Returns how many rows went.
+pub async fn expire_sensitive(pool: &SqlitePool, now: i64) -> Result<u64> {
+    let res = sqlx::query(
+        "DELETE FROM items
+         WHERE expires_at IS NOT NULL AND expires_at <= ?1
+           AND pinned = 0
+           AND id NOT IN (SELECT item_id FROM stickies)",
+    )
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected())
+}
+
+/// `(sensitive_kind, expires_at)` for one row. Test-only for now; a panel badge
+/// would read the same two columns.
+#[cfg(test)]
+pub async fn sensitivity(pool: &SqlitePool, id: &str) -> Result<Option<(Option<String>, Option<i64>)>> {
+    Ok(sqlx::query_as("SELECT sensitive_kind, expires_at FROM items WHERE id = ?1")
+        .bind(id)
+        .fetch_optional(pool)
+        .await?)
 }
 
 pub async fn update_note(pool: &SqlitePool, id: &str, title: &str, content: &str) -> Result<()> {
